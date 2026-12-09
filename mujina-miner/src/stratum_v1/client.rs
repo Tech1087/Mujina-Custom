@@ -547,11 +547,30 @@ impl StratumV1Client {
             }
             "client.reconnect" => {
                 // Pool is requesting reconnect - treat as disconnection
+                crate::job_source::pool_stats::event(&format!(
+                    "the pool asked to reconnect {}",
+                    params
+                ));
                 return Err(StratumError::Disconnected);
+            }
+            "client.show_message" => {
+                let text = params
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|m| m.as_str())
+                    .unwrap_or_default()
+                    .chars()
+                    .take(300)
+                    .collect::<String>();
+                tracing::info!(message = %text, "Message from the pool");
+                crate::job_source::pool_stats::event(&format!("message from the pool: {text}"));
             }
             _ => {
                 // Unknown notification - log and ignore
                 tracing::warn!(method = %method, "Unknown notification method");
+                crate::job_source::pool_stats::event(&format!(
+                    "the pool sent {method} (not handled)"
+                ));
             }
         }
         Ok(())

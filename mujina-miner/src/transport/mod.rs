@@ -2,12 +2,16 @@
 //!
 //! This module handles discovery of mining boards across different
 //! physical transports (USB, PCIe, Ethernet, etc). Each transport
-//! implementation provides device discovery and reports each device
-//! that is connected or disconnected.
+//! implementation provides device discovery and emits transport-specific
+//! events when devices are connected or disconnected.
 
 use anyhow::Result;
 
 pub mod cpu;
+#[cfg(not(windows))]
+pub mod serial;
+#[cfg(windows)]
+#[path = "serial_windows.rs"]
 pub mod serial;
 pub mod usb;
 
@@ -19,47 +23,14 @@ pub use serial::{
 };
 pub use usb::{UsbDeviceInfo, UsbTransport};
 
-/// A device that a transport has found.
-#[derive(Debug)]
-pub enum Device {
-    /// A USB device.
-    Usb(UsbDeviceInfo),
-
-    /// A CPU miner virtual device.
-    Cpu(CpuDeviceInfo),
-}
-
-impl Device {
-    /// Returns the key that the device's transport reports for it.
-    pub fn key(&self) -> DeviceKey {
-        match self {
-            Self::Usb(device) => DeviceKey::Usb(device.device_path.clone()),
-            Self::Cpu(device) => DeviceKey::Cpu(device.device_id.clone()),
-        }
-    }
-}
-
-/// Identifies a device for as long as it is connected.
-///
-/// A transport reports the same key when the device connects and when
-/// it disconnects.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum DeviceKey {
-    /// A USB device, by where it is attached.
-    Usb(usb::DevicePath),
-
-    /// A CPU miner virtual device.
-    Cpu(cpu::DeviceId),
-}
-
-/// An event from a transport.
+/// Generic transport event that can represent different transport types.
 #[derive(Debug)]
 pub enum TransportEvent {
-    /// A device was connected.
-    Connected(Device),
+    /// USB device event
+    Usb(usb::TransportEvent),
 
-    /// A device was disconnected.
-    Disconnected(DeviceKey),
+    /// Virtual (simulated) device event
+    Cpu(cpu::TransportEvent),
 
     /// The transport finished its initial device scan.
     ///

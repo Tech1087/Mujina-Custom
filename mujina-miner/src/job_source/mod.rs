@@ -51,13 +51,19 @@
 //! scheduler enforces it.
 
 // Submodules
+pub mod bitcoin_ipc;
+pub mod cashaddr;
+pub mod core_link;
 pub mod dummy;
 mod extranonce;
 pub mod forced_rate;
+pub mod gbt;
 pub(crate) mod job;
 mod merkle;
 mod messages;
+pub mod pool_stats;
 pub mod stratum_v1;
+pub mod stratum_v2;
 pub mod test_blocks;
 mod version;
 

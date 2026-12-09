@@ -70,6 +70,11 @@ pub struct ChipConfig {
 
     /// PLL search bounds for this chip model.
     pub pll_params: PllParams,
+
+    /// How often the chips get a new job (an ntime roll or the next
+    /// extranonce). Mujina's long-standing default is one second; the
+    /// NerdQX firmware sends one every 500 ms (`m_asicJobIntervalMs`).
+    pub job_interval: std::time::Duration,
 }
 
 impl ChipConfig {
@@ -131,6 +136,56 @@ impl ChipConfig {
 
         best_config
     }
+
+    /// The achievable hash clock nearest to `freq`, if one lies within
+    /// `max_error` of it.
+    ///
+    /// [`calculate_pll`](Self::calculate_pll) only accepts frequencies the
+    /// dividers reach to within 1 MHz, and with the BM1370's divider bounds
+    /// roughly one whole MHz in four has no such setting (549, 561, 601,
+    /// ...). A tuner stepping in fixed notches lands on those all the time;
+    /// this maps a request onto the closest clock the PLL can actually
+    /// produce, the way the reference firmware does (it accepts up to
+    /// 2 MHz of error). Among equally close settings the lowest VCO wins,
+    /// matching `calculate_pll`. The result is always inside
+    /// `freq_range` and always has a `calculate_pll` solution.
+    pub fn nearest_achievable(&self, freq: Frequency, max_error: Frequency) -> Option<Frequency> {
+        let target_mhz = freq.mhz();
+        let params = &self.pll_params;
+        let mut best: Option<(f32, f32, f32)> = None; // (error, vco, mhz)
+        for ref_div in [2u8, 1u8] {
+            for post_div1 in 1..=7u8 {
+                for post_div2 in 1..=post_div1 {
+                    for fb_div in params.fb_div_min..=params.fb_div_max {
+                        let vco = CRYSTAL_MHZ * fb_div as f32 / ref_div as f32;
+                        if vco < params.vco_min_mhz || vco > params.vco_max_mhz {
+                            continue;
+                        }
+                        let mhz = vco / (post_div1 as f32 * post_div2 as f32);
+                        let candidate = Frequency::from_mhz(mhz);
+                        if !self.freq_range.contains(&candidate) {
+                            continue;
+                        }
+                        let error = (mhz - target_mhz).abs();
+                        // inclusive like the firmware (`fabs(target - newf) <= 2.0`),
+                        // with room for f32 rounding at exactly the bound
+                        if error > max_error.mhz() + 1e-3 {
+                            continue;
+                        }
+                        let better = match best {
+                            None => true,
+                            Some((e, v, _)) => error < e || (error == e && vco < v),
+                        };
+                        if better {
+                            best = Some((error, vco, mhz));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, _, mhz)| Frequency::from_mhz(mhz))
+            .filter(|f| self.calculate_pll(*f).is_some())
+    }
 }
 
 /// BM1362 defaults (EmberOne00, S19 J Pro). The frequency range and
@@ -157,6 +212,7 @@ pub fn bm1362() -> ChipConfig {
             vco_min_mhz: 2000.0,
             vco_max_mhz: 3200.0,
         },
+        job_interval: std::time::Duration::from_secs(1),
     }
 }
 
@@ -184,6 +240,7 @@ pub fn bm1370() -> ChipConfig {
             vco_min_mhz: 1600.0,
             vco_max_mhz: 3200.0,
         },
+        job_interval: std::time::Duration::from_secs(1),
     }
 }
 
@@ -212,6 +269,43 @@ pub(super) const CRYSTAL_MHZ: f32 = 25.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearest_achievable_covers_every_whole_mhz_a_tuner_can_ask_for() {
+        let mut config = bm1370();
+        config.freq_range = *config.freq_range.start()..=Frequency::from_mhz(800.0);
+        let two_mhz = Frequency::from_mhz(2.0);
+        for mhz in 400..=800u32 {
+            let want = Frequency::from_mhz(mhz as f32);
+            let got = config
+                .nearest_achievable(want, two_mhz)
+                .unwrap_or_else(|| panic!("nothing within 2 MHz of {mhz}"));
+            assert!(
+                (got.mhz() - mhz as f32).abs() <= 2.0,
+                "{mhz} -> {}",
+                got.mhz()
+            );
+            assert!(
+                config.calculate_pll(got).is_some(),
+                "{mhz} -> {}",
+                got.mhz()
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_achievable_keeps_exact_frequencies_and_respects_range() {
+        let config = bm1370();
+        let zero = Frequency::from_mhz(0.0);
+        let exact = config.nearest_achievable(Frequency::from_mhz(525.0), zero);
+        assert!((exact.unwrap().mhz() - 525.0).abs() < 1e-3);
+        // Above the stock 600 MHz ceiling: nothing, however wide the slack.
+        assert!(
+            config
+                .nearest_achievable(Frequency::from_mhz(700.0), Frequency::from_mhz(50.0))
+                .is_none()
+        );
+    }
     use crate::asic::bm13xx::register::VcoSel;
 
     /// A captured ramp write: PLL enabled, VCO in the low range.

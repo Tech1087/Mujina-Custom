@@ -38,15 +38,6 @@ test-scripts:
 run:
     cargo run --locked --bin mujina-minerd
 
-# Pass "baseline" for the full check with the hashrate band. Needs
-# the board powered. Set MUJINA_POOL_URL/MUJINA_POOL_USER to mine to
-# a pool, or leave them unset to mine to the daemon's dummy source.
-#
-# Quick mining check on an attached Bitaxe Gamma
-[group('hw')]
-test-bitaxe-gamma tier='smoke':
-    cargo test --locked --test bitaxe_gamma -- --ignored --nocapture --test-threads=1 {{tier}}
-
 # Dependency edits use the nightly toolchain until cargo 1.100
 # enforces the cooldown in .cargo/config.toml on stable.
 CARGO_DEPS := "cargo +nightly"

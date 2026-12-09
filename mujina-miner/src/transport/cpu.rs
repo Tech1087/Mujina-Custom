@@ -1,28 +1,24 @@
-//! CPU miner virtual transport.
+//! Virtual-device transport.
 //!
-//! Describes the virtual devices of the CPU mining backend. Unlike USB
-//! devices, these are synthesized at startup based on environment
-//! configuration rather than discovered from hardware.
+//! Events for boards that are not on USB (the simulated NerdQX of a
+//! `--features sim` build). They are synthesized at startup rather than
+//! discovered from hardware.
 
-/// Identifies a CPU miner virtual device.
-///
-/// The transport reports the same ID when a device connects and when
-/// it disconnects.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct DeviceId(String);
+/// Transport events for virtual devices.
+#[derive(Debug)]
+pub enum TransportEvent {
+    /// A virtual device was connected (enabled via environment).
+    CpuDeviceConnected(CpuDeviceInfo),
 
-impl DeviceId {
-    /// Creates an ID from its text.
-    pub fn new(id: impl Into<String>) -> Self {
-        Self(id.into())
-    }
+    /// A virtual device was disconnected.
+    CpuDeviceDisconnected { device_id: String },
 }
 
-/// Information about a CPU miner virtual device.
+/// Information about a virtual device.
 #[derive(Debug, Clone)]
 pub struct CpuDeviceInfo {
     /// Unique identifier for this virtual device.
-    pub device_id: DeviceId,
+    pub device_id: String,
 
     /// Number of mining threads to create.
     pub thread_count: usize,

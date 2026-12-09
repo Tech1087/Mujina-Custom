@@ -59,15 +59,33 @@ impl Chain {
         Self { chips, domains }
     }
 
-    /// Assigns chip addresses with the standard interval of 2.
+    /// Assigns chip addresses spread evenly across the 8-bit address space.
     ///
-    /// Interval 2 is the convention observed in firmware captures:
-    /// - S21 Pro (65 chips): addresses 0x00, 0x02, ... 0x80
-    /// - S19 J Pro (126 chips): addresses 0x00, 0x02, ... 0xFA
+    /// BM13xx chips divide the nonce space by chip address, so addresses
+    /// must cover 0-255 evenly or chips hash overlapping nonces. The
+    /// interval is `256 / next_power_of_two(chip_count)`, as in ESP-Miner
+    /// (including shufps' NerdQAxe++ firmware):
+    /// - S21 Pro (65 chips) and S19 J Pro (126 chips): interval 2,
+    ///   addresses 0x00, 0x02, ... (matches firmware captures)
+    /// - NerdQAxe++ (4 chips): interval 64, addresses 0x00, 0x40, 0x80, 0xC0
+    /// - Bitaxe GT (2 chips): interval 128
     ///
-    /// Returns error if chip count exceeds address space (max 128 chips).
+    /// A fixed interval of 2 on a 4-chip chain packs the chips into
+    /// 0x00-0x06; on a NerdQAxe++ that made chips hash duplicate nonces
+    /// (about a fifth of all results, rejected by the pool as
+    /// duplicate-share).
     pub fn assign_addresses(&mut self) -> Result<(), AddressOverflowError> {
-        self.assign_addresses_with_interval(2)
+        let interval = Self::spread_interval(self.chips.len());
+        self.assign_addresses_with_interval(interval)
+    }
+
+    /// Address interval that spreads `chip_count` chips across 0-255.
+    pub fn spread_interval(chip_count: usize) -> u8 {
+        match chip_count {
+            0 | 1 => 1,        // a lone chip sits at 0x00 whatever the interval
+            n if n > 256 => 1, // can't fit; assign_addresses_with_interval reports it
+            n => (256 / n.next_power_of_two()) as u8,
+        }
     }
 
     /// Assigns addresses with an explicit interval for unusual boards.
@@ -305,8 +323,43 @@ mod tests {
         let topology = TopologySpec::single_domain(129);
         let mut chain = Chain::from_topology(&topology);
 
-        let result = chain.assign_addresses();
+        let result = chain.assign_addresses_with_interval(2);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn small_chains_spread_across_address_space() {
+        let addresses = |n: usize| {
+            let mut chain = Chain::from_topology(&TopologySpec::single_domain(n));
+            chain.assign_addresses().unwrap();
+            (0..n)
+                .map(|i| chain.chip(ChipId(i)).address)
+                .collect::<Vec<u8>>()
+        };
+        // NerdQAxe++: same addresses shufps' firmware assigns.
+        assert_eq!(addresses(4), vec![0x00, 0x40, 0x80, 0xC0]);
+        // Bitaxe GT.
+        assert_eq!(addresses(2), vec![0x00, 0x80]);
+        // Non-power-of-two counts round up, like ESP-Miner.
+        assert_eq!(addresses(3), vec![0x00, 0x40, 0x80]);
+        assert_eq!(addresses(1), vec![0x00]);
+    }
+
+    #[test]
+    fn spread_interval_matches_esp_miner() {
+        for (chips, interval) in [
+            (1, 1),
+            (2, 128),
+            (4, 64),
+            (6, 32),
+            (12, 16),
+            (65, 2),
+            (126, 2),
+            (128, 2),
+            (129, 1),
+        ] {
+            assert_eq!(Chain::spread_interval(chips), interval, "{chips} chips");
+        }
     }
 
     #[test]
