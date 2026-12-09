@@ -20,6 +20,7 @@ use super::{
     v0,
 };
 use crate::api_client::types::MinerTelemetry;
+use crate::config::MinerSettings;
 
 /// API server configuration.
 #[derive(Debug, Clone)]
@@ -34,6 +35,14 @@ pub(crate) struct SharedState {
     pub miner_telemetry_rx: watch::Receiver<MinerTelemetry>,
     pub board_registry: Arc<Mutex<BoardRegistry>>,
     pub scheduler_cmd_tx: mpsc::Sender<SchedulerCommand>,
+    /// The auto-tuner (port of the NerdQAxePlus firmware tuner).
+    pub tuner: crate::tuner::driver::SharedTuner,
+    /// The settings as last saved. Edited by `PATCH /settings`.
+    pub settings: Arc<Mutex<MinerSettings>>,
+    /// The settings this process actually started with, kept so the API can
+    /// tell the client honestly whether a restart is pending. Immutable for
+    /// the life of the daemon, which is exactly the point.
+    pub running_settings: Arc<MinerSettings>,
 }
 
 impl SharedState {
@@ -45,10 +54,22 @@ impl SharedState {
             .board_registry
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .boards();
+            .boards(&telemetry.threads);
+        // The name shown is the one in effect, not the one pending a
+        // restart, so the dashboard header never claims a rename that the
+        // pool has not seen.
+        telemetry.name = self.running_settings.name.clone();
         telemetry
     }
 }
+
+/// What the web UI needs from the daemon: where to serve, the backplane
+/// (to release a board for flashing), and the restart signal.
+pub type ConsoleParts = (
+    crate::console::ConsoleConfig,
+    Option<mpsc::Sender<crate::backplane::BackplaneCommand>>,
+    Arc<tokio::sync::Notify>,
+);
 
 /// Start the API server.
 ///
@@ -65,6 +86,8 @@ pub async fn serve(
     miner_telemetry_rx: watch::Receiver<MinerTelemetry>,
     mut board_reg_rx: mpsc::Receiver<BoardRegistration>,
     scheduler_cmd_tx: mpsc::Sender<SchedulerCommand>,
+    running_settings: MinerSettings,
+    console: Option<ConsoleParts>,
 ) -> Result<()> {
     let board_registry = Arc::new(Mutex::new(BoardRegistry::new()));
 
@@ -79,8 +102,42 @@ pub async fn serve(
         }
     });
 
-    let app = build_router(miner_telemetry_rx, board_registry, scheduler_cmd_tx);
+    // The auto-tuner (the NerdQAxePlus firmware tuner, run on the host):
+    // the only writer of clocks and voltage while enabled for a board.
+    let (tuner, tuner_requests) =
+        crate::tuner::driver::shared(crate::tuner::driver::TunerEnv::from_env());
+    tokio::spawn(crate::tuner::driver::run(
+        tuner.clone(),
+        tuner_requests,
+        board_registry.clone(),
+        miner_telemetry_rx.clone(),
+        shutdown.clone(),
+    ));
 
+    let tuner_for_console = tuner.clone();
+    let app = build_router(
+        miner_telemetry_rx,
+        board_registry,
+        scheduler_cmd_tx,
+        tuner,
+        running_settings,
+    );
+
+    // The web UI: its own listener, serving the page and this API.
+    if let Some((ui, backplane, restart)) = console {
+        let (api, tuner, shutdown) = (app.clone(), tuner_for_console, shutdown.clone());
+        tokio::spawn(async move {
+            if let Err(e) =
+                crate::console::serve(ui, api, tuner, backplane, restart, shutdown).await
+            {
+                error!(error = %e, "Web UI failed to start");
+            }
+        });
+    }
+
+    let app = app
+        .route("/", routing::get(Redirect::permanent("/swagger-ui")))
+        .route("/api", routing::get(Redirect::permanent("/swagger-ui")));
     let listener = TcpListener::bind(&config.bind_addr).await?;
     let actual_addr = listener.local_addr()?;
 
@@ -110,11 +167,18 @@ pub(crate) fn build_router(
     miner_telemetry_rx: watch::Receiver<MinerTelemetry>,
     board_registry: Arc<Mutex<BoardRegistry>>,
     scheduler_cmd_tx: mpsc::Sender<SchedulerCommand>,
+    tuner: crate::tuner::driver::SharedTuner,
+    running_settings: MinerSettings,
 ) -> Router {
     let state = SharedState {
         miner_telemetry_rx,
         board_registry,
         scheduler_cmd_tx,
+        tuner,
+        // Seeded from what is running; PATCH replaces it and rewrites the
+        // file, and the two are compared to detect a pending restart.
+        settings: Arc::new(Mutex::new(running_settings.clone())),
+        running_settings: Arc::new(running_settings),
     };
 
     let (router, api) = OpenApiRouter::new()
@@ -123,8 +187,6 @@ pub(crate) fn build_router(
         .split_for_parts();
 
     router
-        .route("/", routing::get(Redirect::permanent("/swagger-ui")))
-        .route("/api", routing::get(Redirect::permanent("/swagger-ui")))
         .merge(SwaggerUi::new("/swagger-ui").url("/api/v0/openapi.json", api))
         .layer(
             TraceLayer::new_for_http()
@@ -166,12 +228,25 @@ mod tests {
         let mut board_senders = Vec::new();
         for state in board_states {
             let (tx, rx) = watch::channel(state);
-            registry.push(BoardRegistration { telemetry_rx: rx });
+            registry.push(BoardRegistration {
+                telemetry_rx: rx,
+                command_tx: None,
+                thread_names: Vec::new(),
+            });
             board_senders.push(tx);
         }
 
         TestFixtures {
-            router: build_router(miner_rx, Arc::new(Mutex::new(registry)), cmd_tx),
+            router: build_router(
+                miner_rx,
+                Arc::new(Mutex::new(registry)),
+                cmd_tx,
+                crate::tuner::driver::shared(crate::tuner::driver::TunerEnv::from_values(
+                    None, None,
+                ))
+                .0,
+                MinerSettings::default(),
+            ),
             _board_senders: board_senders,
             _miner_tx: miner_tx,
             _cmd_rx: cmd_rx,
@@ -204,6 +279,9 @@ mod tests {
             hashrate: 1_000_000,
             shares_submitted: 5,
             sources: vec![SourceTelemetry {
+                pending: false,
+                has_work: true,
+                chain: None,
                 name: "pool".into(),
                 url: Some("stratum+tcp://localhost:3333".into()),
                 ..Default::default()
@@ -285,11 +363,17 @@ mod tests {
         let miner_state = MinerTelemetry {
             sources: vec![
                 SourceTelemetry {
+                    pending: false,
+                    has_work: true,
+                    chain: None,
                     name: "pool-a".into(),
                     url: Some("stratum+tcp://a:3333".into()),
                     ..Default::default()
                 },
                 SourceTelemetry {
+                    pending: false,
+                    has_work: true,
+                    chain: None,
                     name: "pool-b".into(),
                     url: None,
                     ..Default::default()
@@ -314,6 +398,9 @@ mod tests {
     async fn source_by_name_returns_match() {
         let miner_state = MinerTelemetry {
             sources: vec![SourceTelemetry {
+                pending: false,
+                has_work: true,
+                chain: None,
                 name: "my-pool".into(),
                 url: Some("stratum+tcp://pool:3333".into()),
                 ..Default::default()
@@ -341,6 +428,9 @@ mod tests {
     async fn source_difficulty_serializes_as_f64() {
         let miner_state = MinerTelemetry {
             sources: vec![SourceTelemetry {
+                pending: false,
+                has_work: true,
+                chain: None,
                 name: "pool".into(),
                 difficulty: Some(2048.5),
                 ..Default::default()
@@ -354,6 +444,18 @@ mod tests {
 
         let source: SourceTelemetry = serde_json::from_str(&body).unwrap();
         assert_eq!(source.difficulty, Some(2048.5));
+    }
+
+    #[tokio::test]
+    async fn tuner_is_404_for_a_board_the_tuner_has_not_adopted() {
+        let board = BoardTelemetry {
+            name: "nqx".into(),
+            model: "NerdQX".into(),
+            ..Default::default()
+        };
+        let fixtures = build_test_router(MinerTelemetry::default(), vec![board]);
+        let (status, _) = get(fixtures.router.clone(), "/api/v0/boards/nqx/tuner").await;
+        assert_eq!(status, 404);
     }
 
     #[tokio::test]

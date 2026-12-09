@@ -1,14 +1,22 @@
-pub(crate) mod bitaxe;
-pub(crate) mod cpu;
-pub(crate) mod emberone00;
+//! Supported boards: the NerdQX and the NerdQAxe++ Rev 6.1 ([`nerd`]),
+//! both driven over USB through their bridge firmware. A simulated NerdQX
+//! ([`nerd_sim`]) exists for development builds only.
+
+pub(crate) mod fan_control;
+pub(crate) mod nerd;
+#[cfg(feature = "sim")]
+pub(crate) mod nerd_sim;
 pub mod pattern;
+pub mod profile;
+pub(crate) mod tracing_reader;
 
 use anyhow::Result;
 use futures::future::BoxFuture;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::{
-    api_client::types::BoardTelemetry, asic::hash_thread::HashThread, transport::UsbDeviceInfo,
+    api::BoardCommand, api_client::types::BoardTelemetry, asic::hash_thread::HashThread,
+    transport::UsbDeviceInfo,
 };
 
 /// Returned by board factory functions with everything the backplane
@@ -22,6 +30,10 @@ pub struct BackplaneConnector {
 
     /// Watch receiver for the board's telemetry stream.
     pub telemetry_rx: watch::Receiver<BoardTelemetry>,
+
+    /// Sender for runtime board commands (e.g. fan control). `None` if
+    /// the board accepts no commands.
+    pub command_tx: Option<mpsc::Sender<BoardCommand>>,
 
     /// Shuts down the board when awaited. `None` if the board has
     /// no shutdown work to do.
@@ -85,14 +97,14 @@ inventory::collect!(BoardDescriptor);
 /// variables or other means.
 pub type VirtualBoardFactoryFn = fn() -> BoxFuture<'static, Result<BackplaneConnector>>;
 
-/// Descriptor for virtual boards (CPU miner, test boards, etc.).
+/// Descriptor for virtual boards (the simulated NerdQX).
 ///
 /// Virtual boards are registered via `inventory::submit!` like USB boards,
 /// but match on a device type string rather than USB patterns.
 pub struct VirtualBoardDescriptor {
-    /// Device type identifier (e.g., "cpu_miner")
+    /// Device type identifier (e.g., "nerd_sim")
     pub device_type: &'static str,
-    /// Human-readable board name (e.g., "CPU Miner")
+    /// Human-readable board name (e.g., "NerdQX (simulated)")
     pub name: &'static str,
     /// Factory function to create the board
     pub create_fn: VirtualBoardFactoryFn,

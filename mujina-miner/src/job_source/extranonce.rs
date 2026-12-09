@@ -235,6 +235,30 @@ impl ExtranonceRange {
         }
     }
 
+    /// Whether `e` is in this range (same width, counter within bounds).
+    pub fn contains(&self, e: &Extranonce) -> bool {
+        e.width == self.width && (self.first..=self.last).contains(&e.counter)
+    }
+
+    /// The extranonce after `e` in this range, if `e` is in it and not the
+    /// last one.
+    pub fn after(&self, e: &Extranonce) -> Option<Extranonce> {
+        (self.contains(e) && e.counter < self.last).then(|| Extranonce {
+            counter: e.counter + 1,
+            width: self.width,
+        })
+    }
+
+    /// An iterator over the extranonces after `e` in this range; `None` if
+    /// `e` is not in it.
+    pub fn iter_after(&self, e: &Extranonce) -> Option<ExtranonceIter> {
+        self.contains(e).then(|| ExtranonceIter {
+            next: (e.counter < self.last).then(|| e.counter + 1),
+            last: self.last,
+            width: self.width,
+        })
+    }
+
     /// Returns the first extranonce in the range.
     pub fn start(&self) -> Extranonce {
         Extranonce {
@@ -456,6 +480,30 @@ mod tests {
 
     fn bytes(ext: Extranonce) -> Vec<u8> {
         Vec::from(ext)
+    }
+
+    #[test]
+    fn after_carries_on_within_the_range_only() {
+        let r = ExtranonceRange::full(2).unwrap().split(4).unwrap()[1];
+        let first = r.start();
+        let second = r.after(&first).unwrap();
+        assert_eq!(second.counter, first.counter + 1);
+        assert_eq!(
+            r.iter_after(&first).unwrap().next().map(|e| e.counter),
+            Some(second.counter)
+        );
+        // not in the range (another slice, or another width): no answer
+        let other = ExtranonceRange::full(2).unwrap().split(4).unwrap()[0].start();
+        assert!(r.after(&other).is_none() && r.iter_after(&other).is_none());
+        let wide = ExtranonceRange::full(4).unwrap().start();
+        assert!(!r.contains(&wide));
+        // the last one has nothing after it
+        let last = Extranonce {
+            counter: r.last,
+            width: r.width,
+        };
+        assert!(r.after(&last).is_none());
+        assert!(r.iter_after(&last).unwrap().next().is_none());
     }
 
     fn ext(bytes: &[u8]) -> Extranonce {

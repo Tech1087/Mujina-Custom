@@ -273,6 +273,7 @@ impl StratumV1Source {
                     debug!("Pool doesn't support version rolling");
                 }
 
+                super::pool_stats::version_mask(authorized_mask);
                 // Store the mask (or lack thereof)
                 if let Some(state) = &mut self.state {
                     state.version_mask = authorized_mask;
@@ -298,6 +299,7 @@ impl StratumV1Source {
                     "Subscribed."
                 );
 
+                super::pool_stats::subscribed(&extranonce1, extranonce2_size);
                 // Update or create protocol state
                 // Preserve version_mask if already set by VersionRollingConfigured
                 if let Some(state) = &mut self.state {
@@ -317,6 +319,17 @@ impl StratumV1Source {
                 debug!(job_id = %job.job_id, clean_jobs = job.clean_jobs, "Received job from pool");
 
                 let clean_jobs = job.clean_jobs;
+                super::pool_stats::job(super::pool_stats::JobDetail {
+                    job_id: job.job_id.clone(),
+                    clean: clean_jobs,
+                    prev_hash: Some(job.prev_hash.to_string()),
+                    version: job.version.to_consensus() as u32,
+                    nbits: Some(job.nbits.to_consensus()),
+                    ntime: Some(job.ntime),
+                    merkle_branches: job.merkle_branches.len(),
+                    coinbase1: &job.coinbase1,
+                    coinbase2: &job.coinbase2,
+                });
                 let template = self.job_to_template(job)?;
                 let event = if clean_jobs {
                     SourceEvent::ReplaceJob(template)
@@ -329,7 +342,8 @@ impl StratumV1Source {
 
             ClientEvent::DifficultyChanged(diff) => {
                 let difficulty = Difficulty::from_f64(diff);
-                debug!(difficulty = %difficulty, "Pool difficulty changed");
+                info!(difficulty = %difficulty, "Pool difficulty set");
+                super::pool_stats::difficulty(diff);
                 if let Some(state) = &mut self.state {
                     state.share_difficulty = Some(difficulty);
                 }
@@ -337,34 +351,31 @@ impl StratumV1Source {
 
             ClientEvent::VersionMaskSet(mask) => {
                 info!(mask = format!("{:#010x}", mask), "Version mask set");
+                super::pool_stats::version_mask(Some(mask));
                 if let Some(state) = &mut self.state {
                     state.version_mask = Some(mask);
                 }
             }
 
             ClientEvent::ShareAccepted { job_id, nonce } => {
-                if !self.first_share_logged {
-                    self.first_share_logged = true;
-                    info!(
-                        pool = %self.config.url,
-                        user = %self.config.username,
-                        nonce = format!("{:#x}", nonce),
-                        job_id = %job_id,
-                        "First share accepted."
-                    );
-                } else {
-                    debug!(
-                        pool = %self.config.url,
-                        user = %self.config.username,
-                        nonce = format!("{:#x}", nonce),
-                        job_id = %job_id,
-                        "Share accepted."
-                    );
-                }
+                self.first_share_logged = true;
+                super::pool_stats::accepted(1, Some((&job_id, nonce)));
+                info!(
+                    pool = %self.config.url,
+                    nonce = format!("{:#010x}", nonce),
+                    job_id = %job_id,
+                    "Share ACCEPTED by pool"
+                );
             }
 
             ClientEvent::ShareRejected { job_id, reason } => {
-                warn!(job_id = %job_id, reason = %reason, "Share rejected by pool");
+                super::pool_stats::rejected(&reason.to_string(), Some(&job_id), None);
+                warn!(
+                    pool = %self.config.url,
+                    job_id = %job_id,
+                    reason = %reason,
+                    "Share REJECTED by pool"
+                );
             }
 
             ClientEvent::Disconnected => {
@@ -512,6 +523,7 @@ impl StratumV1Source {
     /// exponential backoff when the connection drops.
     pub async fn run(mut self) -> Result<()> {
         info!(pool = %self.config.url, "Waiting for hash threads before connecting");
+        super::pool_stats::init("Stratum V1", &self.config.url, &self.config.username);
 
         // Phase 1: wait until hash threads are available before connecting.
         // Drain commands; only UpdateHashRate matters here.
@@ -545,15 +557,18 @@ impl StratumV1Source {
             self.first_share_logged = false;
 
             info!(pool = %self.config.url, "Connecting to pool");
+            super::pool_stats::set_status("connecting");
 
             let connected_at = Instant::now();
             match self.connect_and_run().await {
                 ConnectOutcome::Shutdown => return Ok(()),
                 ConnectOutcome::Fatal(e) => {
                     error!(error = %e, "Fatal pool error, not reconnecting");
+                    super::pool_stats::disconnected(&format!("fatal, not reconnecting: {e}"));
                     return Err(e);
                 }
                 ConnectOutcome::Disconnected => {
+                    super::pool_stats::disconnected("connection lost");
                     // Invalidate stale work from the dead connection.
                     if let Err(e) = self.event_tx.send(SourceEvent::ClearJobs).await {
                         warn!(error = %e, "Failed to send ClearJobs");
@@ -616,6 +631,7 @@ impl StratumV1Source {
         };
 
         let client_handle = tokio::spawn(async move { client.run_with_transport(transport).await });
+        super::pool_stats::connected();
 
         // Main event loop
 
@@ -652,6 +668,7 @@ impl StratumV1Source {
                                 "Submitting share"
                             );
 
+                            super::pool_stats::submitted(&share.job_id, share.nonce);
                             match self.share_to_submit_params(share) {
                                 Ok(submit_params) => {
                                     if let Err(e) = client_command_tx.send(

@@ -1,0 +1,34 @@
+[package]
+name = "bitcoin_core_sv2"
+description = "A library to get Stratum V2 Template Distribution and Job Declaration Protocols from Bitcoin Core over IPC"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+authors = ["The Stratum V2 Developers"]
+homepage = "https://stratumprotocol.org"
+documentation = "https://docs.rs/bitcoin_core_sv2"
+readme = "README.md"
+keywords = ["stratum", "mining", "bitcoin", "bitcoin-core"]
+
+[dependencies]
+tracing = "0.1.41"
+tracing-subscriber = "0.3.19"
+tokio = { version = "1.44.1", features = ["full"] }
+tokio-util = { version = "0.7.10", features = ["codec", "compat"] }
+async-channel = "1.5.1"
+
+# Bitcoin Core v30.x IPC dependencies
+bitcoin_capnp_types_v30 = { package = "bitcoin-capnp-types", version = "0.1.2" }
+
+# Bitcoin Core v31.x IPC dependencies
+bitcoin_capnp_types_v31 = { package = "bitcoin-capnp-types", version = "0.2.1" }
+
+# Bitcoin Core v32.x IPC dependencies (schema identical to Core v32.0's
+# src/ipc/capnp; added in Mujina's vendored copy of 0.6.0)
+bitcoin_capnp_types_v32 = { package = "bitcoin-capnp-types", version = "=0.3.0" }
+
+# fetching from github enables synchronizing development workflows across sv2-apps and stratum repos
+# it MUST be changed before bitcoin-core-sv2 is published to crates.io
+# with the proper version of stratum-core being fetched from crates.io as well
+stratum-core = { version = "0.6.0" }
