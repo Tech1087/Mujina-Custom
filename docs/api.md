@@ -84,13 +84,43 @@ table is a summary and may not be exhaustive.
 |--------|--------------|--------------------------------|
 | GET    | `/miner`     | Full state snapshot            |
 | PATCH  | `/miner`     | Update miner config (e.g. pause) |
+| GET    | `/settings`  | Miner name and pool settings   |
+| PATCH  | `/settings`  | Save miner name and/or pool    |
+
+`/settings` is persisted configuration. A PATCH is saved and applied at
+once: the mining sources are re-read and a changed pool is swapped in live
+(boards keep the old pool until the new one has sent work), so
+`restart_required` is false. The pool password
+is never returned — `pool.password_set` reports only whether one is
+stored, and omitting `password` from a PATCH keeps the stored value.
+
+The miner's name is also sent to the pool as the worker suffix
+(`user.name`), so `worker_username` in the response shows the full string
+that will be authorized.
 
 ### Boards
 
-| Method | Path              | Description           |
-|--------|-------------------|-----------------------|
-| GET    | `/boards`         | List connected boards |
-| GET    | `/boards/{name}`  | Single board detail   |
+| Method | Path                       | Description                |
+|--------|----------------------------|----------------------------|
+| GET    | `/boards`                  | List connected boards      |
+| GET    | `/boards/{name}`           | Single board detail        |
+| PATCH  | `/boards/{name}/fan`       | Fan control policy         |
+| PATCH  | `/boards/{name}/tuning`    | Manual frequency/voltage   |
+| GET    | `/boards/{name}/tuner` | Auto-tuner status, per-chip stability, settings, decisions |
+| PATCH  | `/boards/{name}/tuner` | Tuner on/off, mode, ranges, caps, fan, manual point |
+| POST   | `/boards/{name}/tuner/reset` | Forget the learned point |
+
+Each NerdQX board has its own tuner. Manual `/tuning` (optionally with
+`chip`) is accepted only while that board's tuner is off. See
+[boards.md](boards.md#api).
+
+### Node and logging
+
+| Method | Path       | Description                               |
+|--------|------------|-------------------------------------------|
+| GET    | `/node`    | Bitcoin Core IPC status (tip, shares, blocks) |
+| GET    | `/logging` | `{"mode":"normal"\|"debug"}`              |
+| PATCH  | `/logging` | Switch logging mode at runtime            |
 
 ### Sources
 
