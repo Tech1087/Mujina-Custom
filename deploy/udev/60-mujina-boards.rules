@@ -1,0 +1,12 @@
+# Mujina's boards: NerdQX and NerdQAxe++ (USB bridge firmware c0de:caf1 /
+# c0de:caf2) and the ESP32-S3 bootloader they show while being flashed
+# (303a:1001).
+#  - group dialout, so Mujina's user can open the serial ports;
+#  - USB autosuspend off for the boards (a suspended bridge drops work);
+#  - ModemManager leaves the ports alone (it probes new serial ports with AT
+#    commands, which garble the boards' protocol).
+# Nothing else on the machine is changed.
+SUBSYSTEM=="usb", ATTR{idVendor}=="c0de", ATTR{idProduct}=="caf[12]", TEST=="power/control", ATTR{power/control}="on"
+SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ATTR{idProduct}=="1001", TEST=="power/control", ATTR{power/control}="on"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="c0de", ATTRS{idProduct}=="caf[12]", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"

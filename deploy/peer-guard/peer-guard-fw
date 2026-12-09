@@ -1,0 +1,106 @@
+#!/usr/bin/python3 -I
+"""peer-guard-fw: the one thing peer-guard may do as root.
+
+It denies, or stops denying, one whole public IPv4 network (/16 to /32) to
+one of the Bitcoin nodes' peer ports in ufw, as the top rule, tagged
+"peer-guard". Nothing else: no other ports (only those listed in
+/etc/peer-guard-fw.ports, which root writes), no private or reserved ranges,
+no rule it didn't add, and at most 64 such rules. peer-guard runs it through
+sudo (/etc/sudoers.d/peer-guard-fw allows exactly this file).
+
+  peer-guard-fw list                 the networks it blocks: "NET PORT" lines
+  peer-guard-fw add NET PORT         block NET on PORT (tcp)
+  peer-guard-fw remove NET PORT      stop blocking it
+"""
+import ipaddress
+import re
+import subprocess
+import sys
+
+UFW = "/usr/sbin/ufw"
+PORTS_FILE = "/etc/peer-guard-fw.ports"
+TAG = "peer-guard"
+MAX_RULES = 64
+LINE = re.compile(r"^(\d+)/tcp\s+DENY(?:\s+IN)?\s+(\d+\.\d+\.\d+\.\d+(?:/\d+)?)\s+#\s*" + TAG + r"\b")
+
+
+def die(msg, code=2):
+    print(f"peer-guard-fw: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def ufw(*args):
+    return subprocess.run([UFW, *args], capture_output=True, text=True, timeout=60)
+
+
+def allowed_ports():
+    try:
+        with open(PORTS_FILE) as f:
+            return {int(x) for x in f.read().split() if x.isdigit()}
+    except OSError:
+        return set()
+
+
+def check_net(s):
+    try:
+        n = ipaddress.ip_network(s, strict=True)
+    except ValueError:
+        die(f"not a network address: {s!r}")
+    if n.version != 4:
+        die("IPv4 only (the nodes listen on IPv4 only)")
+    if not 16 <= n.prefixlen <= 32:
+        die(f"{n}: only /16 to /32")
+    if not n.is_global or n.is_multicast:
+        die(f"{n}: not a public range")
+    return n
+
+
+def check_port(s):
+    if not s.isdigit() or int(s) not in allowed_ports():
+        die(f"port {s!r} is not one of the node ports in {PORTS_FILE}")
+    return int(s)
+
+
+def listed():
+    out = ufw("status")
+    if out.returncode != 0 or not out.stdout.startswith("Status: active"):
+        die("ufw isn't active", 3)
+    rules = set()
+    for line in out.stdout.splitlines():
+        m = LINE.match(line.strip())
+        if m:
+            net = m.group(2) if "/" in m.group(2) else m.group(2) + "/32"
+            rules.add((str(ipaddress.ip_network(net, strict=False)), int(m.group(1))))
+    return rules
+
+
+def main(argv):
+    if len(argv) == 1 and argv[0] == "list":
+        for net, port in sorted(listed()):
+            print(net, port)
+        return 0
+    if len(argv) != 3 or argv[0] not in ("add", "remove"):
+        die("usage: peer-guard-fw list | add NET PORT | remove NET PORT")
+    n, port = check_net(argv[1]), check_port(argv[2])
+    have = listed()
+    key = (str(n), port)
+    spec = ["proto", "tcp", "from", str(n), "to", "any", "port", str(port)]
+    if argv[0] == "add":
+        if key in have:
+            return 0
+        if len(have) >= MAX_RULES:
+            die(f"already {len(have)} peer-guard rules (the most is {MAX_RULES})", 4)
+        out = ufw("insert", "1", "deny", *spec, "comment", f"{TAG} whole-network ban")
+        if out.returncode != 0 and "position" in (out.stderr + out.stdout).lower():
+            out = ufw("deny", *spec, "comment", f"{TAG} whole-network ban")  # no rule 1 to go before
+    else:
+        if key not in have:
+            return 0
+        out = ufw("delete", "deny", *spec)
+    if out.returncode != 0:
+        die((out.stderr or out.stdout).strip() or "ufw failed", 5)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
