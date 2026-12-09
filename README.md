@@ -1,260 +1,226 @@
-# mujina-miner
+# Mujina-Custom
 
-Open-source Bitcoin mining firmware.
+Open-source mining software for **NerdQX** and **NerdQAxe++ Rev 6.1**
+boards over USB. Mine to a pool, or solo to your own **Bitcoin Core** and
+**Bitcoin Cash Node**, with each board on the source you pick, all from
+one web page on your phone or desktop.
 
-## Why Mujina
+> **This is a fork** of [256foundation/mujina](https://github.com/256foundation/mujina),
+> the 256 Foundation's open-source mining firmware, by its authors and
+> contributors. It adds the board support, tuners, node mining, web page
+> and installer described below. It is not an official 256 Foundation
+> release; for Mujina itself, and the hardware it supports (Bitaxe,
+> EmberOne00), go upstream. Which upstream changes this fork takes and
+> which it doesn't: [docs/upstream.md](docs/upstream.md).
 
-You bought the hardware, but someone else controls the software. Whether
-you have thousands of machines in a data center or one in your basement,
-the firmware running them is closed. It comes from the manufacturer or a
-third-party vendor, and you can't read it, audit it, or change it.
+- [Features](#features)
+- [Requirements](#requirements)
+- [Install](#install)
+- [First run](#first-run)
+- [Day to day](#day-to-day)
+- [Updating](#updating)
+- [Troubleshooting](#troubleshooting)
+- [What's changed](#whats-changed)
+- [Documentation](#documentation)
+- [Support](#support)
+- [License](#license)
 
-Mujina is here to change that: one open-source codebase to run any
-hashboard from any vendor on any control board, written by hardware
-engineers, protocol authors, and mining operators from across the industry.
-Read every line, modify it without permission, control it through a
-documented API, and pay no dev fee. Own your firmware.
+## Features
 
-## Current Status
+**Boards**
+- NerdQX and NerdQAxe++ Rev 6.1 on the raw USB bridge firmware, one board
+  or several, each started with its firmware's default settings.
+- Each model runs its own tuner: a port of the **NerdQX 1.1.1 firmware
+  tuner** for the NerdQX, and the **thermal tuner** for the NerdQAxe++.
+- Per-chip clocks, temperatures, hashrate and error rate on the Boards page.
+- Regulator fan **Linked**, **PID** or **Manual**; fans go to 100% whenever
+  Mujina stops.
+- No false overheat at boot; a board that fails to start is tried again
+  until it does.
+- A **Flash** tab puts the raw bridge firmware on a board (or stock
+  ESP-Miner back), from the browser.
 
-Mujina is under active development. Today's supported hardware is a
-starting point:
+**Mining sources** ([docs/mining-sources.md](docs/mining-sources.md))
+- Three lanes that can run at once: a **pool** (Stratum V1 or V2), your
+  own **Bitcoin Core**, your own **Bitcoin Cash Node** (this machine or
+  another one).
+- Pick **Pool / BTC / BCH per board**; changes apply live, without a
+  restart. Boards keep their old work until the new source has some.
+- Bitcoin Core over **IPC**, **RPC** or **both**: with both, IPC is used
+  and RPC stands by, switching at once if IPC stops, and every block found
+  over IPC is also sent over RPC.
+- A board whose node goes down is lent to another lane until it's back.
+- 100% of every block you find on your own node goes to your address.
+  There is **no default address**: a node lane doesn't start until you
+  enter yours.
 
-**Working now**
+**Setup without a terminal**
+- A **node finder** shows the Bitcoin nodes on the machine; **Mine to it?**
+  links one.
+- A **test checklist** checks a node before mining to it (running,
+  synced, right software and chain, IPC, cookie, address), and every line
+  that fails says how to fix it.
+- **Fixes** are shown as the exact change (a diff) and made only after you
+  confirm with your password: backup first, checked after, rolled back
+  automatically if anything fails, and undoable later.
 
-- **[Bitaxe Gamma](mujina-miner/src/board/bitaxe_gamma.md)** (single
-  BM1370 ASIC): an open-source single-chip miner. Good for developers
-  and advanced users who want to run Mujina on real hardware today.
-- **CPU backend**: software SHA-256 hashing, no hardware required.
-  Useful for exercising Mujina itself, testing pool and other server
-  software against a working miner client, and teaching the full mining
-  pipeline. See [CPU Mining](docs/cpu-mining.md).
+**Web page** ([docs/web-ui.md](docs/web-ui.md))
+- Dashboard, boards and every chip, Bitcoin and Bitcoin Cash (node, work,
+  shares, odds, blocks found), pool, system, logs, a debug bundle, Flash,
+  settings. Works on a phone.
 
-**Landing now**
+**Security** ([docs/security.md](docs/security.md))
+- One-time setup code, then an admin password for every change; the
+  password again before any node change.
+- CSRF protection, API tokens for scripts, LAN-only by default, HTTPS with
+  a self-signed certificate from the installer.
 
-- **[EmberOne00](https://github.com/256foundation/emberone00-pcb)**
-  (twelve BM1362 ASICs): a sister project from the 256 Foundation. An
-  open-source hashboard designed to be driven by open firmware.
+**Installer and `mujinactl`** ([docs/install.md](docs/install.md))
+- Builds from source; Mujina runs as its own `mujina` user.
+- Optionally installs **Bitcoin Core** and/or **Bitcoin Cash Node**, each
+  checked against its release signatures.
+- Health check, updates with automatic rollback, password reset, HTTPS,
+  uninstall.
+- Changes no system tuning settings: no CPU, power, network or kernel
+  tweaks. It only sets up the boards' USB (serial access, no autosuspend).
 
-**Near-term targets**
+**Optional: peer-guard** keeps bad peers off your nodes
+([docs/peer-guard.md](docs/peer-guard.md)).
 
-- Installable images for the Antminer S19 series
-- The 256 Foundation's forthcoming
-  [Libreboard](https://github.com/256foundation/libreboard) control
-  board
-- Broader support for commercial mining machines
+## Requirements
 
-APIs are still moving and parts of the docs lag the code.
+- **Ubuntu 24.04** (desktop or server), x86_64 or aarch64. Other
+  distributions aren't tested.
+- About **6 GB** free for the build; an internet connection.
+- NerdQX and/or NerdQAxe++ Rev 6.1 boards on USB. A board still on stock
+  ESP-Miner can be switched from the web page's **Flash** tab.
+- To mine solo: Bitcoin Core (30 or newer for IPC; any recent version over
+  RPC) and/or Bitcoin Cash Node, synced. The installer can install them;
+  a full node needs about 750 GB (Bitcoin) or 250 GB (Bitcoin Cash), or
+  much less pruned.
 
-## Quick Start
-
-Build Mujina and watch it run end to end, no mining hardware required.
-On Debian or Ubuntu:
-
-```bash
-git clone https://github.com/256foundation/mujina.git
-cd mujina
-sudo apt-get install libudev-dev libssl-dev
-MUJINA_CPUMINER_THREADS=1 MUJINA_CPUMINER_DUTY=50 MUJINA_USB_DISABLE=1 \
-  cargo run --bin mujina-minerd
-```
-
-In this example, the CPU backend hashes in software against a dummy job
-source, exercising the full pipeline: job distribution, hashing, share
-detection, logging, and the API. When you're ready to mine for real,
-continue below.
-
-## Build Requirements
-
-Mujina builds with the current stable
-[Rust toolchain](https://rustup.rs). Install the additional packages
-below for your platform.
-
-### Linux
-
-On Debian or Ubuntu:
-
-```bash
-sudo apt-get install libudev-dev libssl-dev
-```
-
-Other distributions need their equivalents of the udev and openssl
-development packages.
-
-### macOS
-
-macOS is supported. Install Xcode Command Line Tools alongside the Rust
-toolchain. A build failure on `openssl-sys` usually means the build
-can't find openssl; see the
-[openssl crate's macOS notes](https://docs.rs/openssl/latest/openssl/#automatic)
-for the supported installation and environment options.
-
-## Building
-
-mujina-miner is a cargo workspace. Build and test it the usual way:
-
-```bash
-cargo build
-cargo test
-```
-
-The workspace contains several binaries: `mujina-minerd` (the daemon),
-`mujina-cli`, and others. Running requires picking one:
-
-```bash
-cargo run --bin mujina-minerd
-```
-
-If you'll be working in the repo regularly, install
-[just](https://github.com/casey/just) (`cargo install just`) for
-shorter aliases that avoid retyping the `--bin` flag:
+## Install
 
 ```bash
-just run        # same as cargo run --bin mujina-minerd
-just test       # same as cargo test
-just checks     # fmt, lint, and test in one step
+sudo apt-get install -y git
+git clone https://github.com/Tech1087/Mujina-Custom.git
+cd Mujina-Custom
+sudo deploy/install.sh
 ```
 
-Examples in the rest of this README use plain cargo so they work
-without `just` installed.
+The installer asks:
 
-## Running
+1. **HTTPS for the web page?** Yes is the default. Your browser warns once
+   about the self-signed certificate; the installer prints its fingerprint
+   so you can check it.
+2. **Install a node?** Only if none is found: `btc`, `bch`, `both` or
+   `none` (`none` starts with a pool).
 
-Mujina is currently configured through environment variables.
-Persistent configuration via the REST API and CLI will follow as those
-interfaces mature.
+The build takes 10–30 minutes. At the end it prints the page's address
+and a setup code:
 
-### Connecting to a job source
+```
+  Open https://192.0.2.10:8088/
+  Setup code: ABCD-EFGH-JKMN
+```
 
-Point Mujina at a Stratum v1 mining pool:
+Options (`--nodes=`, `--prune=`, `--https`, `--ui-port=`, `--yes`, ...) and
+exactly what the installer changes on the machine:
+[docs/install.md](docs/install.md).
+
+## First run
+
+1. Open the address and enter the **setup code**, then choose an admin
+   password (10 characters or more).
+2. **Settings → Mining source** opens with the node finder already run.
+   - **Your own node**: under *Nodes on this machine*, press **Mine to
+     it?**, pick how to reach Bitcoin Core (IPC, RPC or both), enter your
+     address, press **Test**, fix anything the checklist flags, then
+     **Save and mine to it**. A Bitcoin Cash Node on another machine:
+     **Enter one by hand**.
+   - **A pool**: **Pool → Set up**, enter its address, your user (an
+     address for solo pools) and password, **Test**, **Save**.
+3. Plug in the boards. With more than one lane, set each board under
+   **Which board mines what**.
+
+## Day to day
+
+| | |
+|---|---|
+| `mujinactl check` | health check; every failing line says how to fix it |
+| `mujinactl logs` | follow Mujina's log |
+| `sudo mujinactl setup-code` | the setup code again (until a password is set) |
+| `sudo mujinactl reset-password` | forgot the password: makes a new setup code |
+| `sudo mujinactl https on\|off` | HTTPS for the page |
+| `sudo mujinactl install-nodes --btc --bch` | install a node later |
+| `sudo mujinactl peer-guard on\|off\|status` | optional peer protection |
+| `sudo mujinactl uninstall` | remove Mujina (never the nodes or their data) |
+
+The web page's **Logs → Download debug bundle** collects everything
+needed to ask for help, with passwords hidden.
+
+## Updating
 
 ```bash
-MUJINA_POOL_URL="stratum+tcp://pool.example.com:3333" \
-MUJINA_POOL_USER="your-address.worker" \
-cargo run --bin mujina-minerd
+sudo mujinactl update --check   # list new commits
+sudo mujinactl update           # build, switch, restart; rolls back if it doesn't come up
+sudo mujinactl update-nodes     # newer verified Core / BCHN releases, for nodes mujinactl installed
 ```
 
-`MUJINA_POOL_USER` defaults to `mujina-testing` and `MUJINA_POOL_PASS`
-defaults to `x`, so only `MUJINA_POOL_URL` is strictly required.
+## Troubleshooting
 
-### Testing without a pool
+- Start with `mujinactl check`, then `journalctl -u mujina -n 100`.
+- **No boards**: `lsusb | grep -E 'c0de|303a'` should list them. A board on
+  stock firmware shows as `303a:1001`: flash it from the **Flash** tab.
+- **A lane has no work**: Settings → Mining source → **Test** on that node;
+  the checklist names the problem and its fix.
+- **Can't reach the page**: check the port with `mujinactl check`, and
+  allow it from your LAN if `ufw` is on
+  (`sudo ufw allow from 192.0.2.0/24 to any port 8088 proto tcp`, with
+  your LAN's range).
 
-Omit `MUJINA_POOL_URL` to use a dummy job source that generates
-synthetic mining work. Useful for development without a network
-connection.
+More in [docs/install.md](docs/install.md#troubleshooting).
 
-```bash
-cargo run --bin mujina-minerd
-```
+## What's changed
 
-### Controlling log output
+Compared with upstream Mujina, this fork adds the NerdQX / NerdQAxe++
+driver and tuners, node mining (Bitcoin Core IPC/RPC, Bitcoin Cash Node),
+lanes with per-board choice and live switching, the web page, the node
+finder and fixes, login and HTTPS, and the installer. Every change is
+listed and explained in [CHANGES.md](CHANGES.md); upstream commits taken
+and skipped are in [docs/upstream.md](docs/upstream.md).
 
-The default filter emits Mujina log entries at info level and
-third-party crates at warn. Two environment variables adjust it.
-`MUJINA_LOG` filters Mujina's own modules, named exactly as the log
-output shows them, and a bare level applies to Mujina as a whole.
-`RUST_LOG` keeps its usual Rust meaning: a directive that names a
-crate adds to the defaults, and a bare level takes full control of
-the filter. `MUJINA_LOG` wins where the two overlap.
+## Documentation
 
-```bash
-# Default: info for Mujina, warn for third-party crates
-cargo run --bin mujina-minerd
+| | |
+|---|---|
+| [Install](docs/install.md) | requirements, the installer, `mujinactl`, nodes, updates, uninstall |
+| [Mining sources](docs/mining-sources.md) | lanes, node finder, checklist and fixes, Core IPC/RPC/both, BCH, pools, live swapping |
+| [Security](docs/security.md) | login, tokens, HTTPS, what runs as root |
+| [Web UI](docs/web-ui.md) | every page |
+| [Boards](docs/boards.md) | NerdQX / NerdQAxe++, NerdQX tuner, fans, version rolling |
+| [NerdQAxe++ tuner](docs/nerdqaxe-tuner.md) | the thermal tuner |
+| [Stratum V2](docs/stratum-v2.md) | SV2 pools and payout checks |
+| [peer-guard](docs/peer-guard.md) | optional node peer protection |
+| [Building](docs/building.md) | building from source, simulated boards (no hardware), tests |
+| [API](docs/api.md), [Architecture](docs/architecture.md) | for developers |
+| [Upstream](docs/upstream.md) | upstream commits taken and skipped |
 
-# Trace all of Mujina, third-party crates stay at warn
-MUJINA_LOG=trace cargo run --bin mujina-minerd
+## Support
 
-# Trace the Stratum v1 client, everything else unchanged
-MUJINA_LOG=stratum_v1=trace cargo run --bin mujina-minerd
+If Mujina-Custom is useful to you, donations help keep it maintained:
 
-# Debug Stratum v1 and trace BM13xx at the same time
-MUJINA_LOG=stratum_v1=debug,asic::bm13xx=trace \
-  cargo run --bin mujina-minerd
+**BTC:** `bc1q8t24zyc6rxspszjxnkkez80r5w4mztxhx49m9tvdglzfhejg69rsn4c4qe`
 
-# Trace a third-party crate, Mujina's defaults unchanged
-RUST_LOG=nusb=trace cargo run --bin mujina-minerd
-```
+Bugs and questions: [open an issue](https://github.com/Tech1087/Mujina-Custom/issues).
+Please attach the debug bundle (Logs → Download debug bundle). It hides
+passwords, but it does show your payout addresses and your nodes' peers.
 
-Debug shows logical stages and summaries: chip initialization, jobs
-received from the pool, shares submitted. Trace adds step-by-step
-execution detail: individual serial frames, I2C transactions, and USB
-device events.
-
-### Using the REST API
-
-Mujina logs the API bind address at startup. By default it's
-`127.0.0.1:7785`; set `MUJINA_API_LISTEN` to change it:
-
-```bash
-# All interfaces, default port
-MUJINA_API_LISTEN="0.0.0.0" cargo run --bin mujina-minerd
-
-# All interfaces, custom port
-MUJINA_API_LISTEN="0.0.0.0:9000" cargo run --bin mujina-minerd
-```
-
-See [REST API](docs/api.md) for endpoints and conventions. The
-`/api/v0/` prefix signals the API is still in flux. Authentication
-is on the roadmap.
-
-## Contributing
-
-We welcome contributions! Whether you're fixing bugs, adding features,
-improving documentation, or simply exploring the codebase to learn
-about Bitcoin mining protocols and hardware, your involvement is
-valued.
-
-Please see our [Contribution Guide](CONTRIBUTING.md) for details on
-how to get started. For user-oriented discussion and support, visit
-the [Mujina forum](https://forum.256foundation.org/c/mujina/7). For
-real-time chat, join our [Telegram group](https://t.me/the256foundation)---note
-that Telegram is ephemeral; decisions and important context belong on
-GitHub.
-
-## Further Reading
-
-### Design and operation
-
-- [Architecture Overview](docs/architecture.md): system design and
-  component interaction
-- [REST API](docs/api.md): endpoints, conventions, and OpenAPI spec
-- [CPU Mining](docs/cpu-mining.md): the CPU backend in detail
-- [Container Image](docs/container.md): build and run Mujina as a
-  container
-
-### Protocols
-
-- [BM13xx Chip Reference](mujina-miner/src/asic/bm13xx/REFERENCE.md):
-  serial protocol, registers, and behavior of the BM13xx mining-chip
-  family
-- [Bitaxe-Raw Control Protocol](mujina-miner/src/mgmt_protocol/bitaxe_raw/PROTOCOL.md):
-  management protocol for Bitaxe board peripherals
-
-### Hardware
-
-- [Bitaxe Gamma Board Guide](mujina-miner/src/board/bitaxe_gamma.md):
-  board hardware, firmware flashing, and Mujina integration
-
-### Contributor reference
-
-- [Contribution Guide](CONTRIBUTING.md): process and requirements
-- [Code Style Guide](CODE_STYLE.md): formatting and mechanical style
-- [Coding Guidelines](CODING_GUIDELINES.md): design patterns and best
-  practices
-
-## Related Projects
-
-- [Bitaxe](https://github.com/bitaxeorg): open-source Bitcoin mining
-  hardware
-- [rhapd-bitaxe-gamma](https://github.com/256foundation/rhapd-bitaxe-gamma):
-  pass-through firmware for the Bitaxe Gamma required for use by
-  Mujina; it replaces the deprecated bitaxe-raw
-- [EmberOne00](https://github.com/256foundation/emberone00-pcb): 256
-  Foundation's first open-source Bitcoin mining hashboard
-- [Libreboard](https://github.com/256foundation/libreboard): 256
-  Foundation's open-source mining control board
+Mujina itself is the work of the [256 Foundation](https://github.com/256foundation)
+and its contributors; please support them too.
 
 ## License
 
-This project is licensed under the GNU General Public License v3.0 or
-later. See the [LICENSE](LICENSE) file for details.
+GNU General Public License v3.0 or later, as upstream. See
+[LICENSE](LICENSE). Copyright of upstream Mujina belongs to its authors;
+this fork's changes are under the same license.
