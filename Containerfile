@@ -2,6 +2,8 @@
 FROM docker.io/library/rust:1.94-bookworm@sha256:b2fe2c0f26e0e1759752b6b2eb93b119d30a80b91304f5b18069b31ea73eaee8 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    capnproto \
+    libcapnp-dev \
     libudev-dev \
     pkg-config \
     && rm -rf /var/lib/apt/lists/*
@@ -22,7 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /build/target/release/mujina-minerd /usr/local/bin/
 
-LABEL org.opencontainers.image.source=https://github.com/256foundation/mujina
+LABEL org.opencontainers.image.source=https://github.com/Tech1087/Mujina-Custom
 
 USER mujina
 EXPOSE 7785

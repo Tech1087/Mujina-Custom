@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mujina</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="2.5"/><path d="M9 21V11l7 7 7-7v10" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/></svg>
+    <div class="brand-t"><b>Mujina</b><span id="minerName" class="faint"></span></div>
+    <span class="live" id="live" title="Live: refreshed every 2 s"></span><span class="clock faint" id="clock"></span>
+  </div>
+  <div class="status" id="status"></div>
+  <button class="btn sm" id="authBtn" type="button">Log in</button>
+  <nav class="tabs" id="tabs">
+    <a href="#dash" data-tab="dash">Dashboard</a>
+    <a href="#boards" data-tab="boards">Boards</a>
+    <a href="#pool" data-tab="pool" class="hidden">Pool</a>
+    <a href="#btc" data-tab="btc">Bitcoin</a>
+    <a href="#bch" data-tab="bch" class="hidden">Bitcoin Cash</a>
+    <a href="#peers" data-tab="peers" class="hidden">Peers</a>
+    <a href="#system" data-tab="system">System</a>
+    <a href="#logs" data-tab="logs">Logs</a>
+    <a href="#flash" data-tab="flash">Flash</a>
+    <a href="#settings" data-tab="settings">Settings</a>
+  </nav>
+  <div class="strip" id="strip" aria-live="off"></div>
+</header>
+
+<main>
+  <section id="page-dash"></section>
+  <section id="page-boards" class="hidden"></section>
+  <section id="page-pool" class="hidden"></section>
+  <section id="page-btc" class="hidden"></section>
+  <section id="page-bch" class="hidden"></section>
+  <section id="page-peers" class="hidden"></section>
+  <section id="page-system" class="hidden"></section>
+  <section id="page-logs" class="hidden">
+    <div class="panel">
+      <div class="bar">
+        <div class="seg" id="logSrc"><button data-src="mujina" class="on">Mujina</button><button data-src="core">Bitcoin Core</button><button data-src="bch" class="hidden">BCHN</button></div>
+        <input type="search" id="logFilter" placeholder="Filter (text or regex)">
+        <label class="chk"><input type="checkbox" id="logFollow" checked> Follow</label>
+        <span class="faint small" id="logPath"></span>
+        <button class="btn sm right" id="logClear">Clear view</button>
+      </div>
+      <div class="log" id="log">Loading…</div>
+    </div>
+    <div class="panel">
+      <h3>Debug bundle</h3>
+      <p class="muted small">Every log, the configs (passwords hidden), each chip's health and the boards' state in one text file.</p>
+      <div class="bar">
+        <select id="bundleHours"><option value="1">last hour</option><option value="6">last 6 hours</option><option value="24" selected>last 24 hours</option><option value="72">last 3 days</option></select>
+        <button class="btn primary" id="bundleBtn">Download debug bundle</button>
+        <span class="msg" id="bundleMsg"></span>
+      </div>
+    </div>
+  </section>
+  <section id="page-flash" class="hidden"></section>
+  <section id="page-settings" class="hidden"></section>
+</main>
+<footer id="foot"></footer>
+
+<dialog id="boardDlg">
+  <form method="dialog" class="dlg" id="boardForm">
+    <header><h3>Tuner and board settings</h3><span class="faint" id="bdName"></span></header>
+    <div class="dlg-body">
+      <fieldset id="fsTuner">
+        <legend>NerdQX tuner</legend>
+        <p class="note">The NerdQX firmware's tuner, run by Mujina: one change at a time (the base clock, the core voltage, or one chip's trim), then 60 s to settle and 120 s to measure each chip's valid and hardware-error counters. A weak chip is trimmed down instead of raising the shared rail for all four. Saved per board.</p>
+        <div class="field"><label for="tOn">Tuner on<small>Off: the board runs the manual point below</small></label><input type="checkbox" id="tOn"></div>
+        <div class="field"><label>Mode<small id="tModeHelp"></small></label><div class="seg" id="tMode"><button type="button" data-v="hashrate">Max hashrate</button><button type="button" data-v="efficiency">Efficiency</button></div></div>
+        <div class="field"><label>Base clock range<small id="tFreqLim"></small></label><div class="range2"><input type="number" id="tFmin" step="1"><span>–</span><input type="number" id="tFmax" step="1"><span>MHz</span></div></div>
+        <div class="field"><label>Core voltage range<small id="tVoltLim"></small></label><div class="range2"><input type="number" id="tVmin" step="5"><span>–</span><input type="number" id="tVmax" step="5"><span>mV</span></div></div>
+        <div class="field"><label for="tFanCap">Fan cap<small>The highest fan duty the tuner may push the fans to, 25–100%</small></label><div class="unit"><input type="number" id="tFanCap" min="25" max="100"><span>%</span></div></div>
+        <div class="field"><label for="tTempLimit">Chip limit<small id="tTempHelp"></small></label><div class="unit"><input type="number" id="tTempLimit" min="50"><span>°C</span></div></div>
+        <div class="field"><label for="tPowerCap">Power cap<small id="tPowerLim"></small></label><div class="unit"><input type="number" id="tPowerCap" min="30"><span>W</span></div></div>
+        <div class="field"><label>Learned point<small id="tLearned"></small></label><button type="button" class="btn sm" id="tReset">Forget it</button></div>
+      </fieldset>
+      <fieldset id="fsThermal">
+        <legend>NerdQAxe++ tuner</legend>
+        <p class="note">Holds the chips at a target temperature by walking the clock, with voltage only where the chips need it (one decision every 5 minutes). 68 °C steps down, 69 °C steps down at once, 70 °C shuts the board off. Saved per board.</p>
+        <div class="field"><label for="qOn">Tuner on<small>Off: the board runs the manual point below</small></label><input type="checkbox" id="qOn"></div>
+        <div class="field"><label>Mode<small id="qModeHelp"></small></label><div class="seg" id="qMode"><button type="button" data-v="performance">Performance</button><button type="button" data-v="efficiency">Efficiency</button></div></div>
+        <div class="field"><label for="qTarget">Target chip temperature<small>45–66 °C</small></label><div class="unit"><input type="number" id="qTarget" min="45" max="66" step="1"><span>°C</span></div></div>
+        <div class="field"><label>Clock range<small>The tuner stays inside it; 400–800 MHz</small></label><div class="range2"><input type="number" id="qFmin" min="400" max="788" step="1"><span>–</span><input type="number" id="qFmax" min="412" max="800" step="1"><span>MHz</span></div></div>
+        <div class="field"><label>Voltage range<small>1,050–1,250 mV</small></label><div class="range2"><input type="number" id="qVmin" min="1050" max="1240" step="5"><span>–</span><input type="number" id="qVmax" min="1060" max="1250" step="5"><span>mV</span></div></div>
+        <div class="field"><label>Regulator (VRM) limits<small>Step down at this average / at once at this reading. Only lower than 65 / 68 °C; the board shuts off above 70 °C.</small></label><div class="range2"><input type="number" id="qVrB" min="45" max="65" step="1"><span>/</span><input type="number" id="qVrP" min="46" max="68" step="1"><span>°C</span></div></div>
+        <div class="field"><label for="qAmps">Regulator current limit<small id="qAmpsHelp"></small></label><div class="unit"><input type="number" id="qAmps" min="40" max="90" step="1"><span>A</span></div></div>
+        <div class="field"><label>Start over<small id="qLearned"></small></label><div class="row-btns"><button type="button" class="btn sm" id="qResetLim">Default limits</button><button type="button" class="btn sm" id="qForget">Forget learned clock</button></div></div>
+      </fieldset>
+      <fieldset id="fsFan">
+        <legend>Fans</legend>
+        <div class="field"><label>ASIC fan<small id="fModeHelp"></small></label><div class="seg" id="fMode"><button type="button" data-v="pid">PID</button><button type="button" data-v="manual">Manual</button></div></div>
+        <div class="field" id="rPidT"><label for="fTgt">ASIC fan target<small id="fTgtHelp"></small></label><div class="unit"><input type="number" id="fTgt" min="40" max="75"><span>°C</span></div></div>
+        <div class="field" id="rPidG"><label>ASIC fan PID gains<small id="fPidHelp"></small></label><div class="range2 pid3"><input type="number" id="fP" step="0.01" aria-label="P"><input type="number" id="fI" step="0.01" aria-label="I"><input type="number" id="fD" step="0.01" aria-label="D"></div></div>
+        <div class="field" id="rFixed"><label for="fPct">ASIC fan speed<small>10–100%</small></label><div class="unit"><input type="number" id="fPct" min="10" max="100"><span>%</span></div></div>
+        <div class="field"><label>Regulator fan<small id="rfModeHelp"></small></label><div class="seg" id="rfMode"><button type="button" data-v="linked">Linked</button><button type="button" data-v="pid">PID</button><button type="button" data-v="manual">Manual</button></div></div>
+        <div class="field" id="rfPidT"><label for="rfTgt">Regulator fan target<small>40–75 °C, on the regulator's temperature (firmware default 65)</small></label><div class="unit"><input type="number" id="rfTgt" min="40" max="75"><span>°C</span></div></div>
+        <div class="field" id="rfPidG"><label>Regulator fan PID gains<small>Firmware units, P / I / D</small></label><div class="range2 pid3"><input type="number" id="rfP" step="0.01" aria-label="P"><input type="number" id="rfI" step="0.01" aria-label="I"><input type="number" id="rfD" step="0.01" aria-label="D"></div></div>
+        <div class="field" id="rfFixed"><label for="rfPct">Regulator fan speed<small>10–100%</small></label><div class="unit"><input type="number" id="rfPct" min="10" max="100"><span>%</span></div></div>
+        <p class="note" id="fanNote"></p>
+        <p class="msg warn" id="fanWarn"></p>
+      </fieldset>
+      <fieldset id="fsVr">
+        <legend>Version rolling (VR frequency)</legend>
+        <div class="field"><label for="vrAuto">Follow clock<small id="vrHelp"></small></label><input type="checkbox" id="vrAuto"></div>
+        <div class="field"><label for="vrKhz" id="vrLabel">Frequency<small id="vrLim"></small></label><div class="unit"><input type="number" id="vrKhz" step="0.1"><span>kHz</span><button type="button" class="btn sm" id="vrDefault">Default</button></div></div>
+        <p class="note" id="vrPreview"></p>
+      </fieldset>
+      <fieldset id="fsManual">
+        <legend>Manual point</legend>
+        <p class="note">What the board runs while the tuner is off (all four chips at one clock). Turning the tuner off goes back to it at once.</p>
+        <div class="field"><label for="mFreq">Clock<small id="mFreqLim"></small></label><div class="unit"><input type="number" id="mFreq" step="1"><span>MHz</span></div></div>
+        <div class="field"><label for="mVolt">Core voltage<small id="mVoltLim"></small></label><div class="unit"><input type="number" id="mVolt" step="5"><span>mV</span></div></div>
+        <div class="field"><label>Presets<small>The firmware's</small></label><div class="row-btns" id="presets"></div></div>
+      </fieldset>
+      <div class="field" id="rAll"><label for="tAll">Also apply to the other boards of this model<small>And make the mode and fan target the default for a board not seen yet (mujina.env)</small></label><input type="checkbox" id="tAll"></div>
+    </div>
+    <footer><span class="msg" id="bdMsg"></span><button type="button" class="btn" id="bdClose">Close</button><button type="button" class="btn primary" id="bdApply">Apply</button></footer>
+  </form>
+</dialog>
+
+<dialog id="confirmDlg">
+  <div class="dlg">
+    <header><h3 id="cfTitle">Are you sure?</h3></header>
+    <div class="dlg-body"><p class="muted" id="cfText"></p></div>
+    <footer><button type="button" class="btn" id="cfNo">Cancel</button><button type="button" class="btn primary" id="cfYes">Confirm</button></footer>
+  </div>
+</dialog>
+
+<dialog id="authDlg">
+  <form method="dialog" class="dlg" id="authForm">
+    <header><h3 id="auTitle">Log in</h3><span class="faint small" id="auSub"></span></header>
+    <div class="dlg-body">
+      <p class="muted small" id="auText"></p>
+      <div class="field" id="auCodeRow"><label for="auCode">Setup code<small>Printed by the installer; on the machine: sudo mujinactl setup-code</small></label><input type="text" id="auCode" autocomplete="off" spellcheck="false" style="width:200px;text-transform:uppercase" placeholder="XXXX-XXXX-XXXX"></div>
+      <div class="field"><label for="auPass" id="auPassLabel">Password</label><input type="password" id="auPass" autocomplete="current-password" style="width:260px"></div>
+      <div class="field" id="auPass2Row"><label for="auPass2">Password again<small>At least 10 characters</small></label><input type="password" id="auPass2" autocomplete="new-password" style="width:260px"></div>
+    </div>
+    <footer><span class="msg" id="auMsg"></span><button type="button" class="btn" id="auCancel">Cancel</button><button type="submit" class="btn primary" id="auGo">Log in</button></footer>
+  </form>
+</dialog>
+
+<dialog id="fixDlg">
+  <div class="dlg">
+    <header><h3 id="fxTitle">Fix</h3><span class="faint small" id="fxSub"></span></header>
+    <div class="dlg-body" id="fxBody"></div>
+    <footer><span class="msg" id="fxMsg"></span><button type="button" class="btn" id="fxNo">Cancel</button><button type="button" class="btn danger" id="fxYes">Make this change</button></footer>
+  </div>
+</dialog>
+
+<script src="/app.js"></script>
+</body>
+</html>

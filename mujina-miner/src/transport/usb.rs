@@ -11,7 +11,6 @@
 //! - **macOS**: nusb (enumeration/hotplug) + IOKit (serial port lookup)
 
 use std::collections::HashMap;
-use std::fmt;
 
 use crate::tracing::prelude::*;
 use anyhow::Result;
@@ -21,7 +20,7 @@ use nusb::{DeviceId, DeviceInfo};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{Device, DeviceKey, TransportEvent};
+use super::TransportEvent as OuterTransportEvent;
 
 // Platform-specific serial port discovery, aliased to a common name
 // so call sites are platform-independent.
@@ -36,11 +35,16 @@ mod macos;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+use windows as platform;
+
 // On unsupported platforms, serial port discovery is a stub so the
 // miner still compiles (e.g., for CPU mining). If this is ever
 // called, something has gone wrong because a board matched a USB
 // device on a platform where we can't find its serial ports.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod platform {
     use anyhow::{Result, bail};
     use nusb::DeviceInfo;
@@ -54,35 +58,8 @@ mod platform {
     }
 }
 
-/// Where a USB device is attached, in the platform's terms.
-///
-/// On Linux this is the sysfs path (e.g.,
-/// "/sys/devices/pci0000:00/..."); on macOS it encodes the IOKit
-/// location ID (e.g., "IOKit:0x14200000"). The transport reports the
-/// same path when a device connects and when it disconnects.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct DevicePath(String);
-
-impl DevicePath {
-    /// Creates a device path from the platform's text for it.
-    pub fn new(path: impl Into<String>) -> Self {
-        Self(path.into())
-    }
-
-    /// Returns the path as the platform wrote it.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for DevicePath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 /// Information about a discovered USB device.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UsbDeviceInfo {
     /// USB vendor ID
     pub vid: u16,
@@ -97,9 +74,11 @@ pub struct UsbDeviceInfo {
     pub manufacturer: Option<String>,
     /// Product string (if available)
     pub product: Option<String>,
-    /// Where the device is attached, used for serial port discovery
-    /// and disconnect correlation.
-    pub device_path: DevicePath,
+    /// Platform-specific device path used for serial port discovery
+    /// and disconnect correlation. On Linux this is the sysfs path
+    /// (e.g., "/sys/devices/pci0000:00/..."); on macOS it encodes the
+    /// IOKit location ID (e.g., "IOKit:0x14200000").
+    pub device_path: String,
 }
 
 impl UsbDeviceInfo {
@@ -116,18 +95,28 @@ impl UsbDeviceInfo {
     /// since the retry logic makes it expensive for devices that
     /// don't.
     pub async fn get_serial_ports(&self, expected: usize) -> Result<Vec<String>> {
-        platform::get_serial_ports(self.device_path.as_str(), expected).await
+        platform::get_serial_ports(&self.device_path, expected).await
     }
+}
+
+/// Transport event emitted when devices are discovered or disconnected.
+#[derive(Debug)]
+pub enum TransportEvent {
+    /// A USB device was connected
+    UsbDeviceConnected(UsbDeviceInfo),
+
+    /// A USB device was disconnected
+    UsbDeviceDisconnected { device_path: String },
 }
 
 /// USB transport discovery.
 pub struct UsbTransport {
-    event_tx: mpsc::Sender<TransportEvent>,
+    event_tx: mpsc::Sender<OuterTransportEvent>,
 }
 
 impl UsbTransport {
     /// Create a new USB transport.
-    pub fn new(event_tx: mpsc::Sender<TransportEvent>) -> Self {
+    pub fn new(event_tx: mpsc::Sender<OuterTransportEvent>) -> Self {
         Self { event_tx }
     }
 
@@ -158,13 +147,13 @@ impl UsbTransport {
 /// in both the enumeration results and as a Connected event), which
 /// are filtered out via the known_devices map.
 async fn monitor(
-    event_tx: mpsc::Sender<TransportEvent>,
+    event_tx: mpsc::Sender<OuterTransportEvent>,
     shutdown: CancellationToken,
     mut hotplug: HotplugWatch,
 ) -> Result<()> {
     // Track device_path by DeviceId so disconnect events can report
     // the same device_path that was sent on connect.
-    let mut known_devices: HashMap<DeviceId, DevicePath> = HashMap::new();
+    let mut known_devices: HashMap<DeviceId, String> = HashMap::new();
 
     // Initial enumeration
     for device in nusb::list_devices().await? {
@@ -180,7 +169,7 @@ async fn monitor(
 
         known_devices.insert(device.id(), info.device_path.clone());
 
-        let event = TransportEvent::Connected(Device::Usb(info));
+        let event = OuterTransportEvent::Usb(TransportEvent::UsbDeviceConnected(info));
         if event_tx.send(event).await.is_err() {
             debug!("Event receiver dropped during enumeration");
             return Ok(());
@@ -189,7 +178,7 @@ async fn monitor(
 
     // Signal that the initial scan is done, before watching for hotplug.
     if event_tx
-        .send(TransportEvent::InitialEnumerationComplete)
+        .send(OuterTransportEvent::InitialEnumerationComplete)
         .await
         .is_err()
     {
@@ -206,7 +195,7 @@ async fn monitor(
                     return Ok(());
                 };
 
-                let event = match event {
+                let transport_event = match event {
                     HotplugEvent::Connected(device) => {
                         // Deduplicate: a race between the hotplug
                         // watch and initial enumeration can deliver
@@ -224,7 +213,7 @@ async fn monitor(
                             "USB device added"
                         );
                         known_devices.insert(device.id(), info.device_path.clone());
-                        TransportEvent::Connected(Device::Usb(info))
+                        TransportEvent::UsbDeviceConnected(info)
                     }
                     HotplugEvent::Disconnected(id) => {
                         let Some(device_path) = known_devices.remove(&id) else {
@@ -232,10 +221,11 @@ async fn monitor(
                             continue;
                         };
                         trace!(%device_path, "USB device removed");
-                        TransportEvent::Disconnected(DeviceKey::Usb(device_path))
+                        TransportEvent::UsbDeviceDisconnected { device_path }
                     }
                 };
 
+                let event = OuterTransportEvent::Usb(transport_event);
                 if event_tx.send(event).await.is_err() {
                     debug!("Event receiver dropped, exiting USB monitor");
                     return Ok(());
@@ -257,7 +247,7 @@ fn build_device_info(device: &DeviceInfo) -> UsbDeviceInfo {
         serial_number: device.serial_number().map(str::to_string),
         manufacturer: device.manufacturer_string().map(str::to_string),
         product: device.product_string().map(str::to_string),
-        device_path: DevicePath::new(platform::device_path(device)),
+        device_path: platform::device_path(device),
     }
 }
 
@@ -271,7 +261,7 @@ impl Default for UsbDeviceInfo {
             serial_number: None,
             manufacturer: None,
             product: None,
-            device_path: DevicePath::new(""),
+            device_path: String::new(),
         }
     }
 }

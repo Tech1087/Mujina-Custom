@@ -22,12 +22,18 @@ pub enum Register {
     RemoteTempHigh = 0x01,
     /// Status (read-only)
     Status = 0x02,
-    /// Configuration
+    /// Configuration (read address)
     Config = 0x03,
+    /// Configuration (write address)
+    ConfigWrite = 0x09,
+    /// One-shot conversion start (write any value)
+    OneShot = 0x0F,
     /// Remote temperature, low byte (fractional, read-only)
     RemoteTempLow = 0x10,
     /// Remote temperature offset, high byte (1 C/LSB, read/write)
     RemoteOffsetHigh = 0x11,
+    /// Remote temperature offset, low byte (read/write)
+    RemoteOffsetLow = 0x12,
     /// Local temperature, low byte (fractional, read-only)
     LocalTempLow = 0x15,
     /// N-factor correction (two's complement, read/write)
@@ -50,6 +56,10 @@ pub enum Error<E> {
     /// Remote diode is open or faulted
     #[error("remote diode open")]
     RemoteDiodeOpen,
+
+    /// A one-shot conversion did not finish in time
+    #[error("one-shot conversion timed out")]
+    ConversionTimeout,
 }
 
 /// A raw temperature reading from the TMP451.
@@ -122,6 +132,45 @@ impl<I: I2c> Tmp451<I> {
         let high = self.read_byte(Register::RemoteTempHigh).await?;
         let low = self.read_byte(Register::RemoteTempLow).await?;
         Ok(Reading::from_high_low(high, low))
+    }
+
+    /// Put the part in standby for one-shot conversions, with the
+    /// remote channel's n-factor and offset at zero.
+    ///
+    /// For a TMP451 whose remote input is multiplexed between several
+    /// diodes (the NerdQX routes each ASIC's diode to it in turn), a
+    /// free-running conversion would straddle a channel switch. Standby
+    /// plus one-shot makes every reading start after the switch. Same
+    /// setup as IxTech's NerdQX firmware (`Tmp451::init`).
+    pub async fn configure_one_shot(&mut self) -> Result<()> {
+        // Config1 bit 6 = shutdown/standby; range bit 2 left at standard.
+        self.write_byte(Register::ConfigWrite, 1 << 6).await?;
+        self.write_byte(Register::NFactorCorrection, 0x00).await?;
+        self.write_byte(Register::RemoteOffsetHigh, 0x00).await?;
+        self.write_byte(Register::RemoteOffsetLow, 0x00).await
+    }
+
+    /// Start one conversion and wait for it to finish (status BUSY clear).
+    pub async fn one_shot(&mut self, timeout: std::time::Duration) -> Result<()> {
+        const BUSY: u8 = 0x80;
+        self.write_byte(Register::OneShot, 0xFF).await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let status = self.read_byte(Register::Status).await?;
+            if status & BUSY == 0 {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::ConversionTimeout);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// One-shot conversion of the remote channel, then read it.
+    pub async fn read_remote_one_shot(&mut self) -> Result<Reading> {
+        self.one_shot(std::time::Duration::from_millis(200)).await?;
+        self.read_remote().await
     }
 
     /// Set the remote temperature offset (high byte, 1 C/LSB).

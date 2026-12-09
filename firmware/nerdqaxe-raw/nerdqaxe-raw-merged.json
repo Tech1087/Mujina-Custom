@@ -1,0 +1,6 @@
+{
+  "label": "nerdqaxe-raw 0.1.1 (Mujina drives the board)",
+  "kind": "raw",
+  "board": "nerdqaxe++",
+  "notes": "USB bridge firmware for the NerdQAxe++ Rev 6.1 (c0de:caf1). Rebuilt from the nerdqx-raw tree (nerdqaxe-raw 0.0.1 recovered from its recorded difference), with the 0.1.1 fixes: no restarts when chip replies come in bursts, and the Flash page can restart it into its bootloader (no BOOT button once 0.1.1 is on the board). Deadman: 15 s of host silence, a closed port or a USB drop turns the core rail off and the fans to full. Source: nerdqaxe-raw-0.1.1-source.zip. Merged image written at 0x0."
+}

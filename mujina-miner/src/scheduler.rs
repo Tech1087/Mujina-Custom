@@ -32,9 +32,9 @@
 //! where it belongs.
 
 use slotmap::SlotMap;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 use tokio_stream::wrappers::ReceiverStream;
@@ -42,7 +42,9 @@ use tokio_stream::{StreamExt, StreamMap};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::commands::SchedulerCommand;
-use crate::api_client::types::{MinerTelemetry, SourceTelemetry};
+use crate::api_client::types::{
+    ChipTelemetry, MinerTelemetry, SharePath, SourceTelemetry, ThreadTelemetry,
+};
 use crate::asic::hash_thread::{HashTask, HashThread, HashThreadEvent, Share};
 use crate::job_source::{
     JobTemplate, MerkleRootKind, Share as SourceShare, SourceCommand, SourceEvent,
@@ -72,19 +74,32 @@ type ShareStream = StreamMap<TaskId, ReceiverStream<Share>>;
 /// Window duration for per-thread hashrate estimation.
 const HASHRATE_WINDOW: Duration = Duration::from_secs(5 * 60);
 
+/// Per-task share channel depth. See where the channel is created.
+const SHARE_CHANNEL_CAPACITY: usize = 4096;
+
 /// Fallback timeout for the startup gate, armed when the enumeration-complete
 /// signal arrives. Keeps a board that never reports its hashrate from blocking
 /// the first source broadcast forever.
 const STARTUP_GATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Per-thread measurement floor: minimum share rate for hashrate
-/// estimation (1 share/sec).
+/// estimation (8 shares/sec).
 ///
 /// When pool difficulty is high relative to a thread's hashrate,
 /// shares arrive too infrequently for the estimator to settle. The
 /// scheduler overrides with an easier target so each thread produces
 /// at least this many samples per second.
-const MEASUREMENT_SHARE_RATE: ShareRate = ShareRate::from_interval(Duration::from_secs(1));
+///
+/// Was 1/sec. At that rate a 5-minute window holds ~300 shares, so a
+/// board's measured hashrate wanders by ~6% (1 sigma) window to window
+/// -- measured 13% and 22% swings between consecutive 5-minute reads on
+/// a NerdQAxe++ -- which is enough to trip a 20% "hashrate dropped"
+/// guard on noise alone. 8/sec puts the target below a BM13xx chain's
+/// own ticket mask (~1 nonce/sec/chip at nameplate), so every nonce the
+/// chips report is counted (expected work is taken at the stricter of
+/// the two), roughly 4x the samples and half the noise. Still under the
+/// flood cap, and only shares meeting the pool's target leave the miner.
+const MEASUREMENT_SHARE_RATE: ShareRate = ShareRate::from_interval(Duration::from_millis(125));
 
 /// Per-thread flood ceiling: maximum share rate to bound scheduler
 /// processing and network traffic to the source (10 shares/sec).
@@ -131,6 +146,119 @@ pub struct SourceRegistration {
 
     /// Command sender for this source (SubmitShare, etc.)
     pub command_tx: mpsc::Sender<SourceCommand>,
+
+    /// Lane label ("pool", "btc", "bch") boards are routed by when more
+    /// than one source runs. See [`RoutingConfig`].
+    pub chain: Option<String>,
+
+    /// Cancelled to stop the source when the scheduler retires it (replaced
+    /// by a newer source for the same lane, or removed).
+    pub stop: Option<CancellationToken>,
+}
+
+/// How boards are split across job sources when more than one runs (e.g.
+/// Bitcoin Core for BTC and Bitcoin Cash Node for BCH).
+///
+/// Each hash thread has a *preferred* source and an *assigned* one. The
+/// preferred source comes from a rule (`MUJINA_BOARD_CHAINS`) or, for
+/// boards no rule names, from balancing: each new board goes to the source
+/// with the fewest boards, and keeps it. The assigned source is the
+/// preferred one, unless that source has had no work (node down, syncing)
+/// for `failover_after`; then the board mines the up source with the fewest
+/// boards until its own comes back. A board only ever gets work from its
+/// assigned source, so two chains never fight over one board.
+///
+/// With a single source none of this applies: every board mines it, as
+/// before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingConfig {
+    /// `(pattern, chain)`, lower case: a thread whose name contains
+    /// `pattern` prefers the source labelled `chain`.
+    pub rules: Vec<(String, String)>,
+    /// `None` = never fail over.
+    pub failover_after: Option<Duration>,
+    /// Lane for boards no rule names (`MUJINA_DEFAULT_LANE`), when that
+    /// lane runs; otherwise they are balanced.
+    pub default_lane: Option<String>,
+}
+
+/// Lanes a board can be put on.
+pub const LANES: [&str; 3] = ["pool", "btc", "bch"];
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            failover_after: Some(DEFAULT_FAILOVER_AFTER),
+            default_lane: None,
+        }
+    }
+}
+
+/// How long a board's own node may be without work before the board is
+/// lent to the other chain. Long enough to ride out a node restart.
+const DEFAULT_FAILOVER_AFTER: Duration = Duration::from_secs(120);
+
+/// How often routes are re-evaluated (failover and fail-back timing).
+const ROUTE_INTERVAL: Duration = Duration::from_secs(5);
+
+impl RoutingConfig {
+    /// `MUJINA_BOARD_CHAINS="NerdQX-1a2b3c4d=btc, NerdQX-5e6f7a8b=bch"` and
+    /// `MUJINA_CHAIN_FAILOVER_SECS` (default 120; `0` or `off` disables).
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_lookup(&crate::config::process_env)
+    }
+
+    /// The same, from any settings lookup (the env file on a reload).
+    pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let rules = Self::parse_rules(&get("MUJINA_BOARD_CHAINS").unwrap_or_default())?;
+        if let Some((_, lane)) = rules.iter().find(|(_, l)| !LANES.contains(&l.as_str())) {
+            return Err(format!(
+                "MUJINA_BOARD_CHAINS: unknown lane '{lane}' (pool, btc or bch)"
+            ));
+        }
+        let default_lane = match get("MUJINA_DEFAULT_LANE").map(|v| v.to_ascii_lowercase()) {
+            None => None,
+            Some(v) if v == "auto" => None,
+            Some(v) if LANES.contains(&v.as_str()) => Some(v),
+            Some(v) => {
+                return Err(format!(
+                    "MUJINA_DEFAULT_LANE='{v}' should be pool, btc, bch or auto"
+                ));
+            }
+        };
+        let failover_after = match get("MUJINA_CHAIN_FAILOVER_SECS").unwrap_or_default().trim() {
+            "" => Some(DEFAULT_FAILOVER_AFTER),
+            "0" | "off" | "never" => None,
+            v => Some(Duration::from_secs(v.parse().map_err(|_| {
+                format!("MUJINA_CHAIN_FAILOVER_SECS='{v}' is not a number of seconds")
+            })?)),
+        };
+        Ok(Self {
+            rules,
+            failover_after,
+            default_lane,
+        })
+    }
+
+    pub(crate) fn parse_rules(raw: &str) -> Result<Vec<(String, String)>, String> {
+        let mut rules = Vec::new();
+        for item in raw
+            .split([',', ';', '\n'])
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+        {
+            let (pattern, chain) = item.split_once('=').ok_or_else(|| {
+                format!("MUJINA_BOARD_CHAINS entry '{item}' should be <board>=<chain>, e.g. NerdQX-1a2b3c4d=bch")
+            })?;
+            let (pattern, chain) = (pattern.trim(), chain.trim());
+            if pattern.is_empty() || chain.is_empty() {
+                return Err(format!("MUJINA_BOARD_CHAINS entry '{item}' is incomplete"));
+            }
+            rules.push((pattern.to_ascii_lowercase(), chain.to_ascii_lowercase()));
+        }
+        Ok(rules)
+    }
 }
 
 /// Item the backplane sends to the scheduler on the thread-registration channel.
@@ -143,6 +271,19 @@ pub enum ThreadRegistration {
     /// Sent once, after every starting thread, so the scheduler knows its
     /// initial board set is fully registered.
     InitialEnumerationComplete,
+}
+
+impl SourceEntry {
+    /// The chain this source mines, for the per-chain share path.
+    fn chain_key(&self) -> String {
+        self.chain.clone().unwrap_or_else(|| {
+            if self.url.as_deref().is_some_and(|u| u.starts_with("bch+")) {
+                "bch".into()
+            } else {
+                "btc".into()
+            }
+        })
+    }
 }
 
 /// Internal scheduler tracking for a registered source.
@@ -162,6 +303,21 @@ struct SourceEntry {
 
     /// Debounced alarm for high-difficulty warnings.
     difficulty_alarm: DebouncedAlarm,
+
+    /// Chain label for routing.
+    chain: Option<String>,
+
+    /// Since when this source has had no work (`None` while it has some).
+    /// A source starts out down: it has no work until its first job.
+    down_since: Option<Instant>,
+
+    /// Stops the source when it is retired.
+    stop: Option<CancellationToken>,
+
+    /// Registered to replace the running source of the same lane. Gets no
+    /// boards until its first job; then the old one is retired and its
+    /// boards move here (see [`Scheduler::promote`]).
+    pending: bool,
 }
 
 /// Whether to update alongside existing work or replace it.
@@ -178,9 +334,21 @@ struct ThreadEntry {
     thread: Box<dyn HashThread>,
     hashrate: HashrateEstimator,
 
+    /// Per-chip estimators, for chains whose shares identify the chip that
+    /// found them. Keyed by chip index and created on first share from
+    /// that chip, so a chip that never reports simply never appears --
+    /// which is itself the signal that it is dead.
+    chip_hashrates: BTreeMap<u8, HashrateEstimator>,
+
     /// Hashrate the thread declared via `ExpectedHashRate`, `None` until its
     /// first report.
     expected: Option<HashRate>,
+
+    /// Source this thread belongs to (multi-source routing).
+    preferred: Option<SourceId>,
+
+    /// Source this thread is mining right now (multi-source routing).
+    assigned: Option<SourceId>,
 }
 
 /// Core scheduler state.
@@ -209,10 +377,13 @@ struct Scheduler {
 
     /// Mining paused
     paused: bool,
+
+    /// How threads are split across sources.
+    routing: RoutingConfig,
 }
 
 impl Scheduler {
-    fn new() -> Self {
+    fn with_routing(routing: RoutingConfig) -> Self {
         Self {
             sources: SlotMap::new(),
             threads: SlotMap::new(),
@@ -221,6 +392,201 @@ impl Scheduler {
             last_thread_count: 0,
             startup_gate: StartupGate::new(),
             paused: false,
+            routing,
+        }
+    }
+
+    /// More than one source: threads are routed (see [`RoutingConfig`]).
+    fn multi_source(&self) -> bool {
+        self.sources.len() > 1
+    }
+
+    fn source_label(&self, id: SourceId) -> String {
+        self.sources
+            .get(id)
+            .map(|s| s.chain.clone().unwrap_or_else(|| s.name.clone()))
+            .unwrap_or_else(|| "none".into())
+    }
+
+    fn source_is_up(&self, id: SourceId) -> bool {
+        self.sources.get(id).is_some_and(|s| s.last_job.is_some())
+    }
+
+    /// Sources boards may be routed to (not a replacement still waiting
+    /// for its first job).
+    fn routable(&self) -> impl Iterator<Item = SourceId> + '_ {
+        self.sources
+            .iter()
+            .filter(|(_, s)| !s.pending)
+            .map(|(id, _)| id)
+    }
+
+    /// The source a thread is mining now: its route, or (before routing
+    /// began, with a single source) the source of its tasks.
+    fn current_source(&self, thread_id: ThreadId) -> Option<SourceId> {
+        self.threads
+            .get(thread_id)
+            .and_then(|t| t.assigned)
+            .or_else(|| {
+                self.tasks
+                    .values()
+                    .find(|t| t.thread_id == thread_id)
+                    .map(|t| t.source_id)
+            })
+    }
+
+    fn lane_source(&self, lane: &str) -> Option<SourceId> {
+        self.sources
+            .iter()
+            .find(|(_, s)| !s.pending && s.chain.as_deref() == Some(lane))
+            .map(|(id, _)| id)
+    }
+
+    /// The source a thread should belong to: a matching rule, else the one
+    /// it already has, else the source with the fewest threads.
+    fn preferred_source(&self, thread_id: ThreadId) -> Option<SourceId> {
+        let entry = self.threads.get(thread_id)?;
+        let name = entry.thread.name().to_ascii_lowercase();
+        for (pattern, chain) in &self.routing.rules {
+            if name.contains(pattern.as_str())
+                && let Some(id) = self.lane_source(chain)
+            {
+                return Some(id);
+            }
+        }
+        if let Some(p) = entry
+            .preferred
+            .filter(|p| self.sources.get(*p).is_some_and(|s| !s.pending))
+        {
+            return Some(p);
+        }
+        if let Some(id) = self
+            .routing
+            .default_lane
+            .as_deref()
+            .and_then(|l| self.lane_source(l))
+        {
+            return Some(id);
+        }
+        // Balance: fewest threads already preferring it; ties go to the
+        // earliest-registered source (the primary).
+        self.routable().min_by_key(|sid| {
+            self.threads
+                .iter()
+                .filter(|(tid, t)| *tid != thread_id && t.preferred == Some(*sid))
+                .count()
+        })
+    }
+
+    /// Where a thread should mine now, given its preferred source.
+    fn actual_source(&self, thread_id: ThreadId, preferred: SourceId, now: Instant) -> SourceId {
+        if self.source_is_up(preferred) {
+            return preferred;
+        }
+        // Never move a board off work onto a source that has none: a board
+        // routed somewhere new (a lane switch, a new pool) keeps mining what
+        // it has until the new source sends its first job.
+        if let Some(current) = self.current_source(thread_id)
+            && current != preferred
+            && self.source_is_up(current)
+            && self.sources.get(current).is_some_and(|s| !s.pending)
+        {
+            return current;
+        }
+        let Some(after) = self.routing.failover_after else {
+            return preferred;
+        };
+        let down_long_enough = self
+            .sources
+            .get(preferred)
+            .and_then(|s| s.down_since)
+            .is_some_and(|t| now.duration_since(t) >= after);
+        if !down_long_enough {
+            return preferred;
+        }
+        // Lend the thread to the up source with the fewest threads.
+        self.routable()
+            .filter(|sid| *sid != preferred && self.source_is_up(*sid))
+            .min_by_key(|sid| {
+                self.threads
+                    .iter()
+                    .filter(|(tid, t)| *tid != thread_id && t.assigned == Some(*sid))
+                    .count()
+            })
+            .unwrap_or(preferred)
+    }
+
+    /// Re-evaluate every thread's preferred and assigned source and move
+    /// the ones that changed. Sources that gained or lost threads re-issue
+    /// their current job so the extranonce space is re-split.
+    async fn reroute(&mut self, share_channels: &mut ShareStream) {
+        if !self.multi_source() {
+            return;
+        }
+        let now = Instant::now();
+        let mut changes = Vec::new();
+        let mut allocation_changed = false;
+        let ids: Vec<ThreadId> = self.eligible_thread_ids().collect();
+        for tid in ids {
+            let Some(preferred) = self.preferred_source(tid) else {
+                continue;
+            };
+            let actual = self.actual_source(tid, preferred, now);
+            let entry = &mut self.threads[tid];
+            if entry.preferred != Some(preferred) {
+                allocation_changed = true;
+            }
+            if entry.preferred != Some(preferred) || entry.assigned != Some(actual) {
+                changes.push((tid, preferred, entry.assigned, actual));
+            }
+            // Record the choice now, so the next board is balanced against
+            // it (a second lane added: boards spread over both, not all
+            // onto the first).
+            entry.preferred = Some(preferred);
+        }
+        if changes.is_empty() {
+            return;
+        }
+
+        let mut affected: Vec<SourceId> = Vec::new();
+        for (tid, preferred, old, new) in changes {
+            if old != Some(new) {
+                let name = self.threads[tid].thread.name().to_string();
+                let reason = if new == preferred {
+                    "its lane"
+                } else {
+                    "failover: its own source has had no work"
+                };
+                info!(
+                    thread = %name,
+                    from = %old.map(|o| self.source_label(o)).unwrap_or_else(|| "-".into()),
+                    to = %self.source_label(new),
+                    reason,
+                    "Board routed"
+                );
+                self.remove_tasks_where(share_channels, |e| e.thread_id == tid);
+                affected.extend(old);
+                affected.push(new);
+            }
+            let entry = &mut self.threads[tid];
+            entry.preferred = Some(preferred);
+            entry.assigned = Some(new);
+        }
+        affected.sort();
+        affected.dedup();
+        for sid in affected {
+            if let Some(job) = self.sources.get(sid).and_then(|s| s.last_job.clone()) {
+                self.assign_job_to_threads(
+                    AssignMode::Replace,
+                    sid,
+                    (*job).clone(),
+                    share_channels,
+                )
+                .await;
+            }
+        }
+        if allocation_changed && !self.startup_gate.is_holding() {
+            self.broadcast_hashrate_change().await;
         }
     }
 
@@ -251,8 +617,33 @@ impl Scheduler {
     /// Degenerate today: the source gets the full aggregate. The signature
     /// takes a source so a proportional split across sources is a localized
     /// change here.
-    fn allocated_hashrate(&self, _source_id: SourceId) -> HashRate {
-        self.expected_hashrate()
+    fn allocated_hashrate(&self, source_id: SourceId) -> HashRate {
+        // A replacement waiting for its first job is sized for the boards it
+        // will take over: a pool connects only once it has hashrate, so with
+        // none it would never get work and never take over.
+        if let Some(lane) = self
+            .sources
+            .get(source_id)
+            .filter(|s| s.pending)
+            .and_then(|s| s.chain.clone())
+        {
+            return match self.lane_source(&lane) {
+                Some(current) => self.allocated_hashrate(current),
+                None => self.expected_hashrate(),
+            };
+        }
+        // One source boards can be routed to (plus replacements): it gets
+        // every board.
+        if self.routable().count() <= 1 {
+            return self.expected_hashrate();
+        }
+        // A thread counts for its own source even while lent to another, so
+        // a down source still sees hashrate to connect and size work for.
+        self.threads
+            .values()
+            .filter(|t| t.preferred == Some(source_id) || t.assigned == Some(source_id))
+            .filter_map(|t| t.expected)
+            .sum()
     }
 
     /// Threads eligible for work: those that have reported an expected hashrate.
@@ -263,24 +654,76 @@ impl Scheduler {
             .map(|(id, _)| id)
     }
 
+    /// Eligible threads that take work from `source_id`: all of them with a
+    /// single source, otherwise those routed to it.
+    fn eligible_thread_ids_for(&self, source_id: SourceId) -> Vec<ThreadId> {
+        let multi = self.multi_source();
+        self.eligible_thread_ids()
+            .filter(|id| !multi || self.threads[*id].assigned == Some(source_id))
+            .collect()
+    }
+
     /// Build a [`MinerTelemetry`] snapshot from current scheduler state.
     ///
     /// The scheduler contributes aggregate stats and source info. Board
     /// and thread details come from the backplane, not the scheduler, so
     /// `boards` is left empty here.
     fn compute_miner_telemetry(&mut self) -> MinerTelemetry {
+        let multi = self.multi_source();
         MinerTelemetry {
+            // Config, not measurement: the API layer fills this in.
+            name: None,
             uptime_secs: self.stats.start_time.elapsed().as_secs(),
             hashrate: u64::from(self.measured_hashrate()),
             shares_submitted: self.stats.shares_submitted,
+            best_share: self.stats.best_share,
+            share_path: Some(self.stats.share_path.clone()),
             paused: self.paused,
             boards: vec![],
+            // The scheduler is the only place that measures per-thread
+            // hashrate. Publishing it lets the API attach each thread to
+            // the board that owns it; without this a multi-board miner can
+            // report an aggregate and nothing else, and has to guess at the
+            // split.
+            threads: self
+                .threads
+                .values_mut()
+                .map(|entry| {
+                    let status = entry.thread.status();
+                    ThreadTelemetry {
+                        chain: entry
+                            .assigned
+                            .filter(|_| multi)
+                            .and_then(|a| self.sources.get(a).and_then(|s| s.chain.clone())),
+                        home_chain: entry
+                            .preferred
+                            .filter(|_| multi)
+                            .and_then(|p| self.sources.get(p).and_then(|s| s.chain.clone())),
+                        name: entry.thread.name().to_string(),
+                        hashrate: u64::from(entry.hashrate.hashrate()),
+                        is_active: status.is_active,
+                        nonces: status.chip_shares_found,
+                        hw_errors: status.hardware_errors,
+                        chips: entry
+                            .chip_hashrates
+                            .iter_mut()
+                            .map(|(index, estimator)| ChipTelemetry {
+                                index: *index,
+                                hashrate: u64::from(estimator.hashrate()),
+                            })
+                            .collect(),
+                    }
+                })
+                .collect(),
             sources: self
                 .sources
                 .values()
                 .map(|s| SourceTelemetry {
+                    chain: s.chain.clone(),
                     name: s.name.clone(),
                     url: s.url.clone(),
+                    pending: s.pending,
+                    has_work: s.last_job.is_some(),
                     difficulty: s.last_job.as_ref().map(|j| {
                         let d = Difficulty::from_target(j.share_target).as_f64();
                         if d >= 10.0 { d.round() } else { d }
@@ -353,23 +796,50 @@ impl Scheduler {
         registration: SourceRegistration,
         source_events: &mut SourceEventStream,
     ) {
+        // A second source for a lane that already runs one replaces it, but
+        // only once it has work: until then the boards stay where they are.
+        let lane = registration.chain.clone();
+        let mut pending = false;
+        if let Some(lane) = lane.as_deref() {
+            // An older replacement that never got work is dropped for this one.
+            let stale: Vec<SourceId> = self
+                .sources
+                .iter()
+                .filter(|(_, s)| s.pending && s.chain.as_deref() == Some(lane))
+                .map(|(id, _)| id)
+                .collect();
+            for id in stale {
+                info!(lane, "Dropping a replacement source that never got work");
+                self.retire(id, source_events);
+            }
+            pending = self.lane_source(lane).is_some();
+        }
         let source_id = self.sources.insert(SourceEntry {
             name: registration.name.clone(),
             url: registration.url,
             command_tx: registration.command_tx,
             last_job: None,
             difficulty_alarm: DebouncedAlarm::new(HIGH_DIFFICULTY_DEBOUNCE),
+            chain: registration.chain.clone(),
+            down_since: Some(Instant::now()),
+            stop: registration.stop,
+            pending,
         });
         source_events.insert(source_id, ReceiverStream::new(registration.event_rx));
         debug!(source_id = ?source_id, name = %registration.name, "Source registered");
+        if pending {
+            info!(
+                lane = %lane.as_deref().unwrap_or("-"),
+                name = %registration.name,
+                "New source for a running lane: boards keep mining the current one until it has work"
+            );
+        }
 
-        // Hashrate is not yet split across sources: each is told the full
-        // aggregate, which over-suggests difficulty to every pool but the one
-        // that should get the whole hashrate.
-        if self.sources.len() > 1 {
-            warn!(
+        if self.multi_source() {
+            info!(
                 sources = self.sources.len(),
-                "Multiple sources active, but hashrate is not split across them"
+                chain = %registration.chain.as_deref().unwrap_or("-"),
+                "Multiple sources: boards are routed per chain (MUJINA_BOARD_CHAINS)"
             );
         }
 
@@ -378,6 +848,122 @@ impl Scheduler {
         // broadcast when the gate opens covers every source.
         if !self.startup_gate.is_holding() {
             self.broadcast_hashrate_change().await;
+        }
+    }
+
+    /// Stop a source and forget it. Threads that were on it lose their
+    /// route (the next reroute gives them one); its tasks are dropped.
+    fn retire(&mut self, id: SourceId, source_events: &mut SourceEventStream) {
+        let Some(entry) = self.sources.remove(id) else {
+            return;
+        };
+        source_events.remove(&id);
+        if let Some(stop) = &entry.stop {
+            stop.cancel();
+        }
+        self.tasks.retain(|_, t| t.source_id != id);
+        for t in self.threads.values_mut() {
+            if t.preferred == Some(id) {
+                t.preferred = None;
+            }
+            if t.assigned == Some(id) {
+                t.assigned = None;
+            }
+        }
+        debug!(name = %entry.name, "Source retired");
+    }
+
+    /// A replacement got its first job: move the old source's boards to it
+    /// and retire the old one.
+    async fn promote(
+        &mut self,
+        new: SourceId,
+        source_events: &mut SourceEventStream,
+        share_channels: &mut ShareStream,
+    ) {
+        let Some(lane) = self.sources.get(new).and_then(|s| s.chain.clone()) else {
+            return;
+        };
+        let old = self.lane_source(&lane);
+        if let Some(entry) = self.sources.get_mut(new) {
+            entry.pending = false;
+        }
+        if let Some(old) = old {
+            let old_name = self.sources[old].name.clone();
+            for t in self.threads.values_mut() {
+                if t.preferred == Some(old) {
+                    t.preferred = Some(new);
+                }
+                if t.assigned == Some(old) {
+                    t.assigned = Some(new);
+                }
+            }
+            self.remove_tasks_where(share_channels, |e| e.source_id == old);
+            self.retire(old, source_events);
+            info!(
+                lane = %lane,
+                from = %old_name,
+                to = %self.sources[new].name,
+                "Switched source: the new one has work, the old one is stopped"
+            );
+        }
+        if let Some(job) = self.sources.get(new).and_then(|s| s.last_job.clone()) {
+            self.assign_job_to_threads(AssignMode::Replace, new, (*job).clone(), share_channels)
+                .await;
+        }
+        self.reroute(share_channels).await;
+        if !self.startup_gate.is_holding() {
+            self.broadcast_hashrate_change().await;
+        }
+    }
+
+    /// Remove every source of a lane (it was turned off).
+    async fn remove_lane(
+        &mut self,
+        lane: &str,
+        source_events: &mut SourceEventStream,
+        share_channels: &mut ShareStream,
+    ) {
+        let ids: Vec<SourceId> = self
+            .sources
+            .iter()
+            .filter(|(_, s)| s.chain.as_deref() == Some(lane))
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            self.remove_tasks_where(share_channels, |e| e.source_id == id);
+            self.retire(id, source_events);
+        }
+        info!(lane, "Lane turned off; its boards move to what still runs");
+        // With one source left there is no routing: give everyone its job.
+        if !self.multi_source()
+            && let Some((id, job)) = self
+                .sources
+                .iter()
+                .next()
+                .and_then(|(id, s)| s.last_job.clone().map(|j| (id, j)))
+        {
+            self.assign_job_to_threads(AssignMode::Replace, id, (*job).clone(), share_channels)
+                .await;
+        }
+        self.reroute(share_channels).await;
+        if !self.startup_gate.is_holding() {
+            self.broadcast_hashrate_change().await;
+        }
+    }
+
+    /// New work from `source_id` reached every thread: the share path's
+    /// first stage, overall and for that source's chain.
+    fn record_job_time(&mut self, source_id: SourceId, received: std::time::Instant) {
+        self.stats.share_path.job.add_since(received);
+        if let Some(source) = self.sources.get(source_id) {
+            self.stats
+                .share_path
+                .chains
+                .entry(source.chain_key())
+                .or_default()
+                .job
+                .add_since(received);
         }
     }
 
@@ -414,6 +1000,7 @@ impl Scheduler {
                 source.difficulty_alarm.reset();
             }
             source.last_job = Some(template.clone());
+            source.down_since = None;
         }
 
         // Skip assignment if no threads registered yet
@@ -461,7 +1048,7 @@ impl Scheduler {
         // TODO: A thread that becomes eligible later is handed the full extranonce
         // range on its first report, overlapping these slices until the next
         // job re-splits.
-        let eligible: Vec<ThreadId> = self.eligible_thread_ids().collect();
+        let eligible: Vec<ThreadId> = self.eligible_thread_ids_for(source_id);
         if eligible.is_empty() {
             debug!(source = %source_name, "No eligible threads yet, job cached for later");
             return;
@@ -484,8 +1071,13 @@ impl Scheduler {
                 .unwrap_or_default();
             let share_target = Self::compute_scheduler_target(hashrate, template.share_target);
 
-            // Create share channel for this task
-            let (share_tx, share_rx) = mpsc::channel(32);
+            // Create share channel for this task. Deep enough to absorb
+            // the scheduler being busy elsewhere for minutes (another
+            // board's chain bring-up takes ~9 s; a chip-target share
+            // rate is a few per second), since a thread that finds it
+            // full drops the share rather than block. tokio allocates
+            // the buffer as it fills, not up front.
+            let (share_tx, share_rx) = mpsc::channel(SHARE_CHANNEL_CAPACITY);
 
             let hash_task = HashTask {
                 template: template.clone(),
@@ -526,6 +1118,7 @@ impl Scheduler {
         // Clear cached job so newly-arriving threads don't get stale work
         if let Some(source) = self.sources.get_mut(source_id) {
             source.last_job = None;
+            source.down_since.get_or_insert_with(Instant::now);
         }
 
         // Remove tasks for this source (channels close, stale shares fail)
@@ -561,14 +1154,38 @@ impl Scheduler {
         // Feed share work to per-thread hashrate estimator
         if let Some(entry) = self.threads.get_mut(task_entry.thread_id) {
             entry.hashrate.record(share.expected_work);
+
+            // Same work, attributed to the chip that produced it. Chains
+            // that do not identify the chip leave this None and get no
+            // per-ASIC breakdown.
+            if let Some(chip) = share.chip {
+                entry
+                    .chip_hashrates
+                    .entry(chip)
+                    .or_insert_with(|| HashrateEstimator::new(HASHRATE_WINDOW))
+                    .record(share.expected_work);
+            }
         }
 
         // Check if share meets source threshold
         if task_entry.template.share_target.is_met_by(hash) {
             self.stats.shares_submitted += 1;
+            let diff = share_difficulty.as_f64();
+            self.stats.best_share = Some(match self.stats.best_share {
+                Some(prev) => prev.max(diff),
+                None => diff,
+            });
 
             // Submit share to originating source
             if let Some(source) = self.sources.get(task_entry.source_id) {
+                self.stats.share_path.nonce.add_since(share.found_at);
+                self.stats
+                    .share_path
+                    .chains
+                    .entry(source.chain_key())
+                    .or_default()
+                    .nonce
+                    .add_since(share.found_at);
                 let source_share = SourceShare::from((share, task_entry.template.id.clone()));
 
                 if let Err(e) = source
@@ -581,8 +1198,30 @@ impl Scheduler {
                         error = %e,
                         "Failed to submit share to source"
                     );
+                } else if matches!(source.chain.as_deref(), Some("btc" | "bch"))
+                    || source
+                        .url
+                        .as_deref()
+                        .is_some_and(|u| u.starts_with("ipc://") || u.starts_with("bch+http://"))
+                {
+                    // Mining straight to a node: the source checks the share
+                    // itself and hands the node only a share that solves a
+                    // block, so "submitting" would overstate what happens.
+                    info!(
+                        chain = %source.chain.as_deref().unwrap_or("-"),
+                        nonce = format!("{:#010x}", nonce),
+                        diff = format!("{:.1}", diff),
+                        shares = self.stats.shares_submitted,
+                        "Share found -> checking for a block"
+                    );
                 } else {
-                    debug!(source = %source.name, "Share submitted to source");
+                    info!(
+                        source = %source.name,
+                        nonce = format!("{:#010x}", nonce),
+                        diff = format!("{:.1}", diff),
+                        shares = self.stats.shares_submitted,
+                        "Share found -> submitting to pool"
+                    );
                 }
             } else {
                 error!(source_id = ?task_entry.source_id, "Share for unknown source");
@@ -649,10 +1288,15 @@ impl Scheduler {
                     "Thread declared expected hashrate"
                 );
 
-                // First report is the thread's connect: hand it any cached jobs.
+                // First report is the thread's connect: hand it any cached
+                // jobs (one source), or route it to its chain (several).
                 if first_report {
-                    self.assign_cached_jobs_to_thread(thread_id, &name, share_channels)
-                        .await;
+                    if self.multi_source() {
+                        self.reroute(share_channels).await;
+                    } else {
+                        self.assign_cached_jobs_to_thread(thread_id, &name, share_channels)
+                            .await;
+                    }
                 }
 
                 // Count the first report toward the startup gate, then
@@ -687,7 +1331,10 @@ impl Scheduler {
         let thread_id = self.threads.insert(ThreadEntry {
             thread,
             hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
+            chip_hashrates: BTreeMap::new(),
             expected: None,
+            preferred: None,
+            assigned: None,
         });
         self.startup_gate.record_registered();
         thread_events.insert(thread_id, ReceiverStream::new(event_rx));
@@ -743,7 +1390,11 @@ impl Scheduler {
             let share_target =
                 Self::compute_scheduler_target(thread_hashrate, template.share_target);
 
-            let (share_tx, share_rx) = mpsc::channel(32);
+            // Same room as every other task: this one is handed to a board
+            // that has just connected, often while the scheduler is about
+            // to wait on another board's chip bring-up (10+ s). With 32
+            // slots it overflowed in testing (49 shares dropped).
+            let (share_tx, share_rx) = mpsc::channel(SHARE_CHANNEL_CAPACITY);
             let hash_task = HashTask {
                 template: template.clone(),
                 extranonce_range: Some(full_extranonce_range),
@@ -758,7 +1409,13 @@ impl Scheduler {
                 .get_mut(thread_id)
                 .expect("Just inserted thread");
             if let Err(e) = entry.thread.update_task(hash_task).await {
-                error!(thread = %thread_name, error = %e, "Failed to assign cached job");
+                // A restart that lands while the board is still coming up
+                // cancels its bring-up; that is a shutdown, not an error.
+                if e.to_string().contains("shut down during bring-up") {
+                    info!(thread = %thread_name, "Board shut down before its first job (restart during bring-up)");
+                } else {
+                    error!(thread = %thread_name, error = %e, "Failed to assign cached job");
+                }
             } else {
                 let task_id = self.tasks.insert(TaskEntry {
                     source_id,
@@ -783,7 +1440,16 @@ impl Scheduler {
         share_channels: &mut ShareStream,
     ) {
         let current_count = thread_events.len();
-        if current_count == self.last_thread_count {
+        // Compare by id, not by count: a board that drops off USB and comes
+        // straight back ends one stream and adds another in the same pass,
+        // which leaves the count unchanged and kept the dead thread
+        // registered (every job then failed on it: "command channel closed").
+        if self
+            .threads
+            .keys()
+            .all(|id| thread_events.contains_key(&id))
+        {
+            self.last_thread_count = current_count;
             return;
         }
 
@@ -805,18 +1471,45 @@ impl Scheduler {
         self.last_thread_count = current_count;
 
         self.broadcast_hashrate_change().await;
+        self.reroute(share_channels).await;
     }
 
     /// Handle an API command, sending the result back on the reply channel.
     ///
     /// Publishes an updated state snapshot before replying so the API
     /// handler's subsequent `borrow()` sees the new value.
+    /// True when routes changed and the boards should be moved now.
     fn handle_api_command(
         &mut self,
         cmd: SchedulerCommand,
         miner_telemetry_tx: &watch::Sender<MinerTelemetry>,
-    ) {
+    ) -> bool {
         match cmd {
+            SchedulerCommand::SetBoardChains { rules, reply } => {
+                let parsed = RoutingConfig::parse_rules(&rules).and_then(|r| {
+                    match r.iter().find(|(_, c)| !LANES.contains(&c.as_str())) {
+                        Some((_, c)) => Err(format!("unknown lane '{c}' (pool, btc or bch)")),
+                        None => Ok(r),
+                    }
+                });
+                match parsed {
+                    Ok(rules) => {
+                        info!(rules = ?rules, "Board lanes changed: moving boards now (no restart)");
+                        self.routing.rules = rules;
+                        let _ = reply.send(Ok(()));
+                        return true;
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(anyhow::anyhow!(e)));
+                    }
+                }
+            }
+            SchedulerCommand::SetRouting { routing } => {
+                self.routing = routing;
+                return true;
+            }
+            // Handled in the run loop (needs the event streams).
+            SchedulerCommand::RemoveLane { .. } => {}
             SchedulerCommand::PauseMining { reply } => {
                 self.paused = true;
                 warn!("Mining paused via API (not yet implemented)");
@@ -830,6 +1523,7 @@ impl Scheduler {
                 let _ = reply.send(Ok(()));
             }
         }
+        false
     }
 
     /// Main scheduler loop.
@@ -859,6 +1553,10 @@ impl Scheduler {
         // complete signal arrives without immediately opening the gate.
         let mut gate_deadline: Option<tokio::time::Instant> = None;
 
+        // Route re-evaluation (failover / fail-back) with several sources.
+        let mut route_interval = tokio::time::interval(ROUTE_INTERVAL);
+        route_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         while !running.is_cancelled() {
             tokio::select! {
                 // Source registration
@@ -868,6 +1566,8 @@ impl Scheduler {
 
                 // Source events
                 Some((source_id, event)) = source_events.next() => {
+                    let was_down = self.sources.get(source_id)
+                        .is_some_and(|s| s.last_job.is_none());
                     let source_name = self.sources.get(source_id)
                         .map(|s| s.name.as_str())
                         .unwrap_or("unknown");
@@ -879,12 +1579,14 @@ impl Scheduler {
                                 job_id = %job_template.id,
                                 "UpdateJob received"
                             );
+                            let received = std::time::Instant::now();
                             self.assign_job_to_threads(
                                 AssignMode::Update,
                                 source_id,
                                 job_template,
                                 &mut share_channels,
                             ).await;
+                            self.record_job_time(source_id, received);
                         }
 
                         SourceEvent::ReplaceJob(job_template) => {
@@ -893,18 +1595,32 @@ impl Scheduler {
                                 job_id = %job_template.id,
                                 "ReplaceJob received"
                             );
+                            let received = std::time::Instant::now();
                             self.assign_job_to_threads(
                                 AssignMode::Replace,
                                 source_id,
                                 job_template,
                                 &mut share_channels,
                             ).await;
+                            self.record_job_time(source_id, received);
                         }
 
                         SourceEvent::ClearJobs => {
                             self.handle_clear_jobs(source_id, &mut share_channels);
                         }
                     }
+                    // A replacement with its first job takes over its lane.
+                    if self.sources.get(source_id).is_some_and(|s| s.pending && s.last_job.is_some()) {
+                        self.promote(source_id, &mut source_events, &mut share_channels).await;
+                    } else if was_down && self.source_is_up(source_id) {
+                        // A source that just got work back takes its boards back.
+                        self.reroute(&mut share_channels).await;
+                    }
+                }
+
+                // Failover / fail-back timing
+                _ = route_interval.tick(), if self.multi_source() => {
+                    self.reroute(&mut share_channels).await;
                 }
 
                 // Share channels (from tasks)
@@ -961,7 +1677,16 @@ impl Scheduler {
 
                 // API commands
                 Some(cmd) = cmd_rx.recv() => {
-                    self.handle_api_command(cmd, &miner_telemetry_tx);
+                    if let SchedulerCommand::RemoveLane { lane, reply } = cmd {
+                        self.remove_lane(&lane, &mut source_events, &mut share_channels).await;
+                        let _ = reply.send(Ok(()));
+                        let _ = miner_telemetry_tx.send(self.compute_miner_telemetry());
+                        continue;
+                    }
+                    if self.handle_api_command(cmd, &miner_telemetry_tx) {
+                        self.reroute(&mut share_channels).await;
+                        let _ = miner_telemetry_tx.send(self.compute_miner_telemetry());
+                    }
                 }
 
                 // Periodic state publishing
@@ -1029,8 +1754,9 @@ pub async fn task(
     source_reg_rx: mpsc::Receiver<SourceRegistration>,
     miner_telemetry_tx: watch::Sender<MinerTelemetry>,
     cmd_rx: mpsc::Receiver<SchedulerCommand>,
+    routing: RoutingConfig,
 ) {
-    let mut scheduler = Scheduler::new();
+    let mut scheduler = Scheduler::with_routing(routing);
     scheduler
         .run(
             running,
@@ -1139,6 +1865,9 @@ impl StartupGate {
 struct MiningStats {
     start_time: std::time::Instant,
     shares_submitted: u64,
+    best_share: Option<f64>,
+    /// Share-path timing (the NerdQAxePlus firmware's ShareMetrics).
+    share_path: SharePath,
 }
 
 impl Default for MiningStats {
@@ -1146,6 +1875,8 @@ impl Default for MiningStats {
         Self {
             start_time: std::time::Instant::now(),
             shares_submitted: 0,
+            best_share: None,
+            share_path: SharePath::default(),
         }
     }
 }
@@ -1160,10 +1891,16 @@ impl MiningStats {
             hashrate.to_human_readable()
         };
 
+        let best_diff_str = self
+            .best_share
+            .map(|d| format!("{:.1}", d))
+            .unwrap_or_else(|| "--".to_string());
+
         info!(
             uptime = %format_duration(elapsed.as_secs()),
             hashrate = %hashrate_str,
             shares = self.shares_submitted,
+            best_diff = %best_diff_str,
             "Mining status."
         );
     }
@@ -1184,10 +1921,11 @@ mod tests {
     #[test]
     fn scheduler_target_passthrough_when_in_range() {
         // Pick a source target that falls between the two bounds.
-        // At 1 TH/s the bounds span roughly difficulty 23 (easiest)
-        // to difficulty 233 (hardest). Difficulty 100 sits in between.
+        // At 1 TH/s the bounds span roughly difficulty 23 (10/sec,
+        // easiest) to difficulty 29 (8/sec, hardest). Difficulty 26 sits
+        // in between.
         let hashrate = HashRate::from_terahashes(1.0);
-        let source_target = Difficulty::from(100).to_target();
+        let source_target = Difficulty::from(26).to_target();
         let result = Scheduler::compute_scheduler_target(hashrate, source_target);
         assert_eq!(result, source_target);
     }
@@ -1236,6 +1974,20 @@ mod tests {
             HashRate::from_terahashes(100.0),
         ] {
             let _result = Scheduler::compute_scheduler_target(hashrate, source_target);
+        }
+    }
+
+    #[test]
+    fn measurement_floor_passes_every_chip_nonce_on_a_bm1370_board() {
+        // A NerdQAxe++ (4x BM1370) runs ~4-6 TH/s; its chips report at
+        // the ticket-mask difficulty (~279 for BM1370). With a hard pool
+        // target the scheduler target must come in below that, so the
+        // hashrate estimate sees every reported nonce.
+        let pool = Difficulty::from(1862).to_target();
+        for ths in [4.0, 4.6, 6.5] {
+            let t = Scheduler::compute_scheduler_target(HashRate::from_terahashes(ths), pool);
+            let d = Difficulty::from_target(t).as_f64();
+            assert!(d < 279.0, "{ths} TH/s -> scheduler difficulty {d}");
         }
     }
 
@@ -1303,5 +2055,557 @@ mod tests {
         gate.record_enumeration_complete();
         gate.record_timeout();
         assert!(!gate.is_holding());
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    //! Two sources (BTC and BCH) and mock boards: which board gets which
+    //! chain's work, and what happens when one node goes away.
+
+    use super::*;
+    use crate::asic::hash_thread::{HashThreadCapabilities, HashThreadStatus};
+    use crate::job_source::{
+        ExtranonceRange, GeneralPurposeBits, MerkleRootTemplate, VersionTemplate,
+    };
+    use bitcoin::hashes::Hash;
+    use std::sync::Mutex;
+
+    type Got = Arc<Mutex<Vec<String>>>;
+
+    struct MockThread {
+        name: String,
+        caps: HashThreadCapabilities,
+        events: Option<mpsc::Receiver<HashThreadEvent>>,
+        _events_tx: mpsc::Sender<HashThreadEvent>,
+        got: Got,
+    }
+
+    #[async_trait::async_trait]
+    impl HashThread for MockThread {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn capabilities(&self) -> &HashThreadCapabilities {
+            &self.caps
+        }
+        async fn configure(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn update_task(&mut self, t: HashTask) -> anyhow::Result<Option<HashTask>> {
+            self.got.lock().unwrap().push(t.template.id.clone());
+            Ok(None)
+        }
+        async fn replace_task(&mut self, t: HashTask) -> anyhow::Result<Option<HashTask>> {
+            self.got.lock().unwrap().push(t.template.id.clone());
+            Ok(None)
+        }
+        async fn go_idle(&mut self) -> anyhow::Result<Option<HashTask>> {
+            Ok(None)
+        }
+        fn take_event_receiver(&mut self) -> Option<mpsc::Receiver<HashThreadEvent>> {
+            self.events.take()
+        }
+        fn status(&self) -> HashThreadStatus {
+            HashThreadStatus::default()
+        }
+    }
+
+    fn job(id: &str) -> JobTemplate {
+        JobTemplate {
+            id: id.to_string(),
+            prev_blockhash: bitcoin::BlockHash::all_zeros(),
+            version: VersionTemplate::new(
+                bitcoin::block::Version::from_consensus(0x2000_0000),
+                GeneralPurposeBits::none(),
+            )
+            .unwrap(),
+            bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+            share_target: bitcoin::Target::MAX,
+            time: 0,
+            merkle_root: MerkleRootKind::Computed(MerkleRootTemplate {
+                coinbase_prefix: vec![0; 10],
+                extranonce_prefix: vec![],
+                extranonce_range: ExtranonceRange::full(4).unwrap(),
+                coinbase_suffix: vec![0; 10],
+                merkle_branches: vec![],
+            }),
+        }
+    }
+
+    struct Harness {
+        s: Scheduler,
+        sources: SourceEventStream,
+        threads: ThreadEventStream,
+        shares: ShareStream,
+        // Keep source command receivers open (hashrate broadcasts land here).
+        _cmd_rxs: Vec<mpsc::Receiver<SourceCommand>>,
+    }
+
+    impl Harness {
+        fn new(routing: RoutingConfig) -> Self {
+            Self {
+                s: Scheduler::with_routing(routing),
+                sources: StreamMap::new(),
+                threads: StreamMap::new(),
+                shares: StreamMap::new(),
+                _cmd_rxs: Vec::new(),
+            }
+        }
+
+        async fn source(&mut self, chain: &str) -> SourceId {
+            self.source_with_stop(chain, None).await
+        }
+
+        async fn source_with_stop(
+            &mut self,
+            chain: &str,
+            stop: Option<CancellationToken>,
+        ) -> SourceId {
+            let (_etx, erx) = mpsc::channel(10);
+            let (ctx, crx) = mpsc::channel(10_000);
+            self._cmd_rxs.push(crx);
+            let before: HashSet<SourceId> = self.s.sources.keys().collect();
+            self.s
+                .handle_source_registration(
+                    SourceRegistration {
+                        name: format!("{chain}-node"),
+                        url: None,
+                        event_rx: erx,
+                        command_tx: ctx,
+                        chain: Some(chain.into()),
+                        stop,
+                    },
+                    &mut self.sources,
+                )
+                .await;
+            self.s
+                .sources
+                .keys()
+                .find(|id| !before.contains(id))
+                .unwrap()
+        }
+
+        async fn board(&mut self, name: &str) -> (ThreadId, Got) {
+            let (tx, rx) = mpsc::channel(10);
+            let got: Got = Default::default();
+            let before: HashSet<ThreadId> = self.s.threads.keys().collect();
+            self.s
+                .handle_new_thread(
+                    Box::new(MockThread {
+                        name: name.into(),
+                        caps: HashThreadCapabilities {},
+                        events: Some(rx),
+                        _events_tx: tx,
+                        got: got.clone(),
+                    }),
+                    &mut self.threads,
+                )
+                .await;
+            let id = self
+                .s
+                .threads
+                .keys()
+                .find(|id| !before.contains(id))
+                .unwrap();
+            self.s
+                .handle_thread_event(
+                    id,
+                    HashThreadEvent::ExpectedHashRate(HashRate::from_megahashes(5_000_000.0)),
+                    &mut self.shares,
+                )
+                .await;
+            (id, got)
+        }
+
+        async fn job(&mut self, source: SourceId, id: &str) {
+            let was_down = !self.s.source_is_up(source);
+            self.s
+                .assign_job_to_threads(AssignMode::Replace, source, job(id), &mut self.shares)
+                .await;
+            if self.s.sources.get(source).is_some_and(|s| s.pending) {
+                self.s
+                    .promote(source, &mut self.sources, &mut self.shares)
+                    .await;
+            } else if was_down {
+                self.s.reroute(&mut self.shares).await;
+            }
+        }
+
+        fn chain_of(&self, t: ThreadId) -> String {
+            self.s.source_label(self.s.threads[t].assigned.unwrap())
+        }
+    }
+
+    fn rules(r: &[(&str, &str)]) -> RoutingConfig {
+        RoutingConfig {
+            rules: r
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            failover_after: Some(DEFAULT_FAILOVER_AFTER),
+            default_lane: None,
+        }
+    }
+
+    /// Same, failing over at once (tests of failover itself).
+    fn rules_instant_failover(r: &[(&str, &str)]) -> RoutingConfig {
+        RoutingConfig {
+            failover_after: Some(Duration::ZERO),
+            ..rules(r)
+        }
+    }
+
+    fn last(g: &Got) -> Option<String> {
+        g.lock().unwrap().last().cloned()
+    }
+
+    fn all(g: &Got) -> Vec<String> {
+        g.lock().unwrap().clone()
+    }
+
+    /// A board that drops off USB and is back before the scheduler next
+    /// looks: the old thread's stream ends and the new one's starts in the
+    /// same pass, so the thread count never changes. The dead thread must
+    /// still go (it kept failing every job with "command channel closed").
+    #[tokio::test]
+    async fn a_board_that_reconnects_at_once_leaves_no_dead_thread() {
+        let mut h = Harness::new(rules(&[("aaaa", "btc")]));
+        let btc = h.source("btc").await;
+        let (old, _) = h.board("NerdQX-aaaa1111").await;
+        h.job(btc, "btc-1").await;
+
+        // its event stream ends (StreamMap drops it silently) ...
+        h.threads.remove(&old);
+        // ... and the board is back in the same pass
+        let (new, got) = h.board("NerdQX-aaaa1111").await;
+        assert_eq!(h.threads.len(), 1);
+        h.s.handle_thread_disconnections(&h.threads, &mut h.shares)
+            .await;
+
+        assert!(
+            !h.s.threads.contains_key(old),
+            "dead thread still registered"
+        );
+        assert!(h.s.threads.contains_key(new));
+        assert!(h.s.tasks.values().all(|t| t.thread_id != old));
+        h.job(btc, "btc-2").await;
+        assert_eq!(last(&got).as_deref(), Some("btc-2"));
+    }
+
+    #[tokio::test]
+    async fn rules_put_each_board_on_its_chain() {
+        let mut h = Harness::new(rules(&[("aaaa", "btc"), ("bbbb", "bch")]));
+        let btc = h.source("btc").await;
+        let bch = h.source("bch").await;
+        // Registered BCH-first on purpose: the rule decides, not the order.
+        let (b, got_b) = h.board("NerdQX-bbbb2222").await;
+        let (a, got_a) = h.board("NerdQX-aaaa1111").await;
+        h.job(btc, "btc-1").await;
+        h.job(bch, "bch-1").await;
+
+        assert_eq!(all(&got_a), vec!["btc-1"]);
+        assert_eq!(all(&got_b), vec!["bch-1"]);
+        assert_eq!(h.chain_of(a), "btc");
+        assert_eq!(h.chain_of(b), "bch");
+        let five_th = HashRate::from_megahashes(5_000_000.0);
+        assert_eq!(h.s.allocated_hashrate(btc), five_th);
+        assert_eq!(h.s.allocated_hashrate(bch), five_th);
+
+        // New work only reaches the boards on that chain.
+        h.job(btc, "btc-2").await;
+        assert_eq!(last(&got_a).as_deref(), Some("btc-2"));
+        assert_eq!(last(&got_b).as_deref(), Some("bch-1"));
+
+        // Telemetry says which chain each board mines.
+        let t = h.s.compute_miner_telemetry();
+        let chain = |n: &str| {
+            t.threads
+                .iter()
+                .find(|x| x.name == n)
+                .unwrap()
+                .chain
+                .clone()
+        };
+        assert_eq!(chain("NerdQX-aaaa1111").as_deref(), Some("btc"));
+        assert_eq!(chain("NerdQX-bbbb2222").as_deref(), Some("bch"));
+    }
+
+    #[tokio::test]
+    async fn boards_without_rules_are_balanced_and_sticky() {
+        let mut h = Harness::new(rules(&[]));
+        let btc = h.source("btc").await;
+        let bch = h.source("bch").await;
+        h.job(btc, "btc-1").await;
+        h.job(bch, "bch-1").await;
+        let (a, got_a) = h.board("NerdQX-zzzz").await;
+        let (b, got_b) = h.board("NerdQX-aaaa").await;
+        assert_eq!(h.chain_of(a), "btc", "first board: primary source");
+        assert_eq!(h.chain_of(b), "bch", "second board: the other one");
+        assert_eq!(all(&got_a), vec!["btc-1"]);
+        assert_eq!(all(&got_b), vec!["bch-1"]);
+        // Nothing moves on later re-evaluation (name order doesn't matter).
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(
+            (h.chain_of(a).as_str(), h.chain_of(b).as_str()),
+            ("btc", "bch")
+        );
+    }
+
+    #[tokio::test]
+    async fn boards_spread_when_a_second_lane_arrives() {
+        // Boards already mining one lane; a second lane is added. Without
+        // rules they are balanced over both, not all kept on the first.
+        let mut h = Harness::new(rules(&[]));
+        let bch = h.source("bch").await;
+        h.job(bch, "bch-1").await;
+        let (a, _got_a) = h.board("NerdQX-aaaa").await;
+        let (b, _got_b) = h.board("NerdQX-bbbb").await;
+        let btc = h.source("btc").await;
+        h.job(btc, "btc-1").await;
+        h.s.reroute(&mut h.shares).await;
+        let mut lanes = vec![h.chain_of(a), h.chain_of(b)];
+        lanes.sort();
+        assert_eq!(lanes, vec!["bch".to_string(), "btc".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn board_chains_change_live() {
+        let mut h = Harness::new(rules(&[("aaaa", "btc")]));
+        let btc = h.source("btc").await;
+        let bch = h.source("bch").await;
+        h.job(btc, "btc-1").await;
+        h.job(bch, "bch-1").await;
+        let (a, got_a) = h.board("NerdQX-aaaa").await;
+        assert_eq!(h.chain_of(a), "btc");
+        let (tx, _rx) = watch::channel(MinerTelemetry::default());
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        let moved = h.s.handle_api_command(
+            SchedulerCommand::SetBoardChains {
+                rules: "NerdQX-aaaa=bch".into(),
+                reply: rtx,
+            },
+            &tx,
+        );
+        assert!(moved);
+        assert!(rrx.await.unwrap().is_ok());
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(h.chain_of(a), "bch");
+        assert_eq!(last(&got_a).as_deref(), Some("bch-1"));
+        // a bad rule is refused and changes nothing
+        let (rtx, rrx) = tokio::sync::oneshot::channel();
+        let moved = h.s.handle_api_command(
+            SchedulerCommand::SetBoardChains {
+                rules: "NerdQX-aaaa=ltc".into(),
+                reply: rtx,
+            },
+            &tx,
+        );
+        assert!(!moved);
+        assert!(rrx.await.unwrap().is_err());
+        assert_eq!(h.chain_of(a), "bch");
+    }
+
+    #[tokio::test]
+    async fn failover_to_the_other_chain_and_back() {
+        let mut h = Harness::new(rules_instant_failover(&[("aaaa", "btc"), ("bbbb", "bch")]));
+        let btc = h.source("btc").await;
+        let bch = h.source("bch").await;
+        let (a, got_a) = h.board("NerdQX-aaaa").await;
+        let (b, got_b) = h.board("NerdQX-bbbb").await;
+        h.job(btc, "btc-1").await;
+        h.job(bch, "bch-1").await;
+
+        // BCHN goes away: the BCH board is lent to BTC and gets BTC work,
+        // and both BTC boards get the job re-split between them.
+        h.s.handle_clear_jobs(bch, &mut h.shares);
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(h.chain_of(b), "btc");
+        assert_eq!(last(&got_b).as_deref(), Some("btc-1"));
+        assert_eq!(h.chain_of(a), "btc");
+        assert_eq!(h.s.eligible_thread_ids_for(btc).len(), 2);
+        // BCH still counts the board as its own, so it reconnects with a
+        // real hashrate.
+        assert!(!h.s.allocated_hashrate(bch).is_zero());
+
+        // BCHN is back: the board returns to BCH with its new work.
+        h.job(bch, "bch-2").await;
+        assert_eq!(h.chain_of(b), "bch");
+        assert_eq!(last(&got_b).as_deref(), Some("bch-2"));
+        assert_eq!(h.s.eligible_thread_ids_for(btc), vec![a]);
+        assert!(!all(&got_a).contains(&"bch-2".to_string()));
+    }
+
+    #[tokio::test]
+    async fn failover_waits_out_the_grace_period() {
+        let mut cfg = rules(&[("aaaa", "btc"), ("bbbb", "bch")]);
+        cfg.failover_after = Some(Duration::from_secs(3600));
+        let mut h = Harness::new(cfg);
+        let btc = h.source("btc").await;
+        let bch = h.source("bch").await;
+        let (_a, _) = h.board("NerdQX-aaaa").await;
+        let (b, got_b) = h.board("NerdQX-bbbb").await;
+        h.job(btc, "btc-1").await;
+        h.job(bch, "bch-1").await;
+        h.s.handle_clear_jobs(bch, &mut h.shares);
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(h.chain_of(b), "bch", "a node restart is waited out");
+        assert_eq!(all(&got_b), vec!["bch-1"]);
+    }
+
+    #[tokio::test]
+    async fn failover_can_be_turned_off() {
+        let mut cfg = rules(&[("aaaa", "btc"), ("bbbb", "bch")]);
+        cfg.failover_after = None;
+        let mut h = Harness::new(cfg);
+        let btc = h.source("btc").await;
+        let bch = h.source("bch").await;
+        let (_a, _) = h.board("NerdQX-aaaa").await;
+        let (b, _) = h.board("NerdQX-bbbb").await;
+        h.job(btc, "btc-1").await;
+        h.job(bch, "bch-1").await;
+        h.s.handle_clear_jobs(bch, &mut h.shares);
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(h.chain_of(b), "bch");
+    }
+
+    #[tokio::test]
+    async fn a_board_whose_node_never_came_up_mines_the_other_chain() {
+        // BCHN still in its initial sync: the BCH board mines BTC meanwhile.
+        let mut h = Harness::new(rules_instant_failover(&[("bbbb", "bch")]));
+        let btc = h.source("btc").await;
+        let _bch = h.source("bch").await;
+        h.job(btc, "btc-1").await;
+        let (b, got_b) = h.board("NerdQX-bbbb").await;
+        assert_eq!(h.chain_of(b), "btc");
+        assert_eq!(all(&got_b), vec!["btc-1"]);
+    }
+
+    #[tokio::test]
+    async fn single_source_is_unchanged() {
+        let mut h = Harness::new(RoutingConfig::default());
+        let btc = h.source("btc").await;
+        let (_a, got_a) = h.board("NerdQX-aaaa").await;
+        let (_b, got_b) = h.board("NerdQX-bbbb").await;
+        h.job(btc, "btc-1").await;
+        assert_eq!(last(&got_a).as_deref(), Some("btc-1"));
+        assert_eq!(last(&got_b).as_deref(), Some("btc-1"));
+        assert!(h.s.threads.values().all(|t| t.assigned.is_none()));
+        let t = h.s.compute_miner_telemetry();
+        assert!(t.threads.iter().all(|x| x.chain.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_new_pool_takes_over_only_once_it_has_work() {
+        let mut h = Harness::new(RoutingConfig::default());
+        let old_stop = CancellationToken::new();
+        let old = h.source_with_stop("pool", Some(old_stop.clone())).await;
+        let (a, got) = h.board("NerdQX-aaaa1111").await;
+        h.job(old, "old-1").await;
+        assert_eq!(last(&got).as_deref(), Some("old-1"));
+
+        // The user saves a different pool: it registers as a replacement.
+        let new = h.source("pool").await;
+        assert!(h.s.sources[new].pending);
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(
+            h.s.threads[a].assigned,
+            Some(old),
+            "boards stay on the old pool"
+        );
+        assert!(!old_stop.is_cancelled());
+
+        // The replacement is told the hashrate it will take over (a pool
+        // connects only then), and the old pool keeps its own.
+        assert!(
+            !h.s.allocated_hashrate(new).is_zero(),
+            "the new pool gets hashrate to connect with"
+        );
+        assert!(
+            !h.s.allocated_hashrate(old).is_zero(),
+            "the old pool keeps its hashrate"
+        );
+
+        // Its first job: the board moves, the old pool is stopped.
+        h.job(new, "new-1").await;
+        assert_eq!(h.s.threads[a].assigned, Some(new));
+        assert_eq!(last(&got).as_deref(), Some("new-1"));
+        assert!(old_stop.is_cancelled(), "old source stopped");
+        assert!(!h.s.sources.contains_key(old));
+        assert!(!h.s.sources[new].pending);
+    }
+
+    #[tokio::test]
+    async fn a_board_switched_to_a_lane_without_work_keeps_mining() {
+        let mut h = Harness::new(RoutingConfig::default());
+        let pool = h.source("pool").await;
+        let (a, got) = h.board("NerdQX-aaaa1111").await;
+        h.job(pool, "pool-1").await;
+        let btc = h.source("btc").await;
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(h.chain_of(a), "pool");
+
+        // Moved to BTC while Core has sent nothing yet: keeps the pool's work.
+        h.s.routing.rules = vec![("aaaa".into(), "btc".into())];
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(h.chain_of(a), "pool");
+        assert_eq!(last(&got).as_deref(), Some("pool-1"));
+
+        // Core's first template: now it moves.
+        h.job(btc, "btc-1").await;
+        assert_eq!(h.chain_of(a), "btc");
+        assert_eq!(last(&got).as_deref(), Some("btc-1"));
+    }
+
+    #[tokio::test]
+    async fn turning_a_lane_off_moves_its_boards() {
+        let mut h = Harness::new(rules(&[("aaaa", "bch")]));
+        let stop = CancellationToken::new();
+        let pool = h.source("pool").await;
+        let bch = h.source_with_stop("bch", Some(stop.clone())).await;
+        let (a, got) = h.board("NerdQX-aaaa1111").await;
+        h.job(pool, "pool-1").await;
+        h.job(bch, "bch-1").await;
+        assert_eq!(h.chain_of(a), "bch");
+
+        let (mut ev, mut sh) = (
+            std::mem::take(&mut h.sources),
+            std::mem::take(&mut h.shares),
+        );
+        h.s.remove_lane("bch", &mut ev, &mut sh).await;
+        (h.sources, h.shares) = (ev, sh);
+        assert!(stop.is_cancelled());
+        assert!(!h.s.sources.contains_key(bch));
+        // One source left: no routing, every board mines it.
+        assert!(h.s.threads[a].assigned.is_none_or(|x| x == pool));
+        assert_eq!(last(&got).as_deref(), Some("pool-1"));
+    }
+
+    #[test]
+    fn lanes_parse() {
+        let get = |k: &str| match k {
+            "MUJINA_BOARD_CHAINS" => Some("NerdQX-1=pool, NerdQAxe-2=bch".to_string()),
+            "MUJINA_DEFAULT_LANE" => Some("BTC".to_string()),
+            _ => None,
+        };
+        let r = RoutingConfig::from_lookup(&get).unwrap();
+        assert_eq!(r.rules[0], ("nerdqx-1".into(), "pool".into()));
+        assert_eq!(r.default_lane.as_deref(), Some("btc"));
+        let bad = |k: &str| (k == "MUJINA_BOARD_CHAINS").then(|| "x=doge".to_string());
+        assert!(RoutingConfig::from_lookup(&bad).is_err());
+    }
+
+    #[test]
+    fn routing_config_parses() {
+        assert_eq!(
+            RoutingConfig::parse_rules("NerdQX-1A2B=btc, NerdQX-5e6f=BCH").unwrap(),
+            vec![
+                ("nerdqx-1a2b".to_string(), "btc".to_string()),
+                ("nerdqx-5e6f".to_string(), "bch".to_string())
+            ]
+        );
+        assert!(RoutingConfig::parse_rules("").unwrap().is_empty());
+        assert!(RoutingConfig::parse_rules("NerdQX-1a2b").is_err());
+        assert!(RoutingConfig::parse_rules("=bch").is_err());
     }
 }

@@ -6,9 +6,12 @@ initialize, control, and communicate with specific mining hardware.
 
 ## Board Implementations
 
-- [`bitaxe.rs`](bitaxe.rs) - Implementation for Bitaxe Gamma boards
-  - See [Bitaxe Gamma Documentation](bitaxe_gamma.md) for detailed hardware
-    information
+- [`profile.rs`](profile.rs) - per-model constants (envelope, regulator,
+  fan PID, version rolling, tuner seeds) from the NerdQAxePlus firmware
+- [`nerd.rs`](nerd.rs) - NerdQX and NerdQAxe++ (4x BM1370, nerdqx-raw /
+  nerdqaxe-raw firmware), one driver for both profiles
+  - See [docs/boards.md](../../../docs/boards.md)
+- [`nerd_sim.rs`](nerd_sim.rs) - simulated NerdQX (`--features sim`)
 
 ## Board Trait
 
@@ -29,7 +32,7 @@ To add support for a new board:
 1. Create a new implementation file (e.g., `myboard.rs`)
 2. Implement the `Board` trait for your board type
 3. Register the board with the inventory system using the appropriate VID/PID
-4. Create documentation similar to `bitaxe_gamma.md` for your board
+4. Add a `BoardProfile` and document it in `docs/boards.md`
 5. Add your board to the supported hardware list in the main README
 
 ## Common Patterns
