@@ -1,0 +1,790 @@
+#!/usr/bin/python3 -I
+"""mujina-node-helper: find the Bitcoin nodes on this machine, and make the
+few changes Mujina's web page may ask for to link one.
+
+Installed root-owned at /usr/local/libexec/mujina/mujina-node-helper. Mujina's
+user may run it as root through sudo (one sudoers rule, this file only).
+It takes one verb and a JSON request on stdin and prints JSON.
+
+  scan                  read-only: running nodes, their systemd units and the
+                        usual data folders; each one's bitcoin.conf, chain,
+                        RPC port, cookie, IPC socket, and whether Mujina's
+                        user can read the cookie and use the socket
+  plan                  read-only: the exact change a fix would make (diff)
+  apply                 make a planned change: backup first, check after,
+                        roll back if the check fails
+  rollback              undo an earlier change from its backup
+  backups               list the changes made, newest first
+  describe              read-only: one data folder or bitcoin.conf, as scan
+                        reports it (for a node typed in by hand)
+
+Everything it may change, and nothing else:
+
+  - in a bitcoin.conf the scan found: add or set `ipcbind=unix`,
+    `rpccookieperms=group`, `server=1`, or an `rpcauth=mujina:...` line;
+  - add Mujina's user to the group that owns a node's data folder, and give
+    that group traverse (x) on the data folder and its chain folder;
+  - make the node's IPC socket usable by that group (chgrp + chmod 0660),
+    now and, through a systemd drop-in on the node's own unit
+    (ExecStartPost), after each start: Bitcoin Core creates the socket with
+    umask 0077 and has no option for it;
+  - restart a node's own systemd unit (one the scan found running it).
+
+Keys that run commands (blocknotify, alertnotify, startupnotify,
+walletnotify, shutdownnotify) and includeconf are never written. Run as
+root it does what is asked of it; run as anyone else `scan` shows what that
+user can see and the other verbs refuse.
+"""
+
+import difflib
+import glob
+import grp
+import hashlib
+import hmac
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+MUJINA_USER = os.environ.get("MUJINA_HELPER_USER", "mujina")
+BACKUP_ROOT = "/var/lib/mujina/helper-backups"
+NODE_BINARIES = ("bitcoind", "bitcoin-node", "bitcoin-qt", "bitcoin")
+UNIT_DIRS = ("/etc/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system")
+ALLOWED_SET = {"ipcbind": {"unix"}, "rpccookieperms": {"group"}, "server": {"1"}}
+NEVER = {"blocknotify", "alertnotify", "startupnotify", "walletnotify",
+         "shutdownnotify", "includeconf"}
+CHAIN_DIRS = {"main": "", "test": "testnet3", "testnet4": "testnet4",
+              "signet": "signet", "regtest": "regtest"}
+RPC_PORTS = {"main": 8332, "test": 18332, "testnet4": 48332, "signet": 38332,
+             "regtest": 18443}
+
+
+def out(obj, code=0):
+    json.dump(obj, sys.stdout, indent=1, sort_keys=True)
+    sys.stdout.write("\n")
+    sys.exit(code)
+
+
+def fail(msg, code=2):
+    out({"ok": False, "error": msg}, code)
+
+
+# ---------------------------------------------------------------------------
+# bitcoin.conf
+# ---------------------------------------------------------------------------
+
+def parse_conf(text):
+    """(top, sections): last value wins; repeated keys kept as lists too."""
+    top, sections, section = {}, {}, None
+    multi = {}
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            sections.setdefault(section, {})
+            continue
+        if "=" not in line:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        target = sections[section] if section else top
+        target[k] = v
+        multi.setdefault((section, k), []).append(v)
+    return top, sections, multi
+
+
+def chain_of(top, args):
+    if args.get("chain"):
+        return args["chain"]
+    for flag, name in (("regtest", "regtest"), ("testnet4", "testnet4"),
+                       ("testnet", "test"), ("signet", "signet")):
+        if args.get(flag) in ("", "1") and flag in args:
+            return name
+    if top.get("chain"):
+        return top["chain"]
+    for flag, name in (("regtest", "regtest"), ("testnet4", "testnet4"),
+                       ("testnet", "test"), ("signet", "signet")):
+        if top.get(flag) == "1":
+            return name
+    return "main"
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# What Mujina's user may do
+# ---------------------------------------------------------------------------
+
+def user_ids(name):
+    try:
+        pw = pwd.getpwnam(name)
+    except KeyError:
+        return None
+    groups = {g.gr_gid for g in grp.getgrall() if name in g.gr_mem}
+    groups.add(pw.pw_gid)
+    return pw.pw_uid, groups
+
+
+def may(path, uid_groups, bits):
+    """Whether the user may `bits` (r=4, w=2, x=1) on path."""
+    if uid_groups is None:
+        return False
+    uid, groups = uid_groups
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if uid == 0:
+        return True
+    mode = st.st_mode
+    if st.st_uid == uid:
+        return (mode >> 6) & bits == bits
+    if st.st_gid in groups:
+        return (mode >> 3) & bits == bits
+    return mode & bits == bits
+
+
+def reachable(path, uid_groups):
+    """Every folder above path is traversable by the user."""
+    d = os.path.dirname(os.path.abspath(path))
+    while True:
+        if not may(d, uid_groups, 1):
+            return False, d
+        if d == "/":
+            return True, None
+        d = os.path.dirname(d)
+
+
+# ---------------------------------------------------------------------------
+# Finding nodes
+# ---------------------------------------------------------------------------
+
+def parse_args(argv):
+    args = {}
+    for a in argv[1:]:
+        if a.startswith("-"):
+            a = a.lstrip("-")
+            k, _, v = a.partition("=")
+            args[k] = v
+    return args
+
+
+def binary_kind(path):
+    """('core'|'bchn'|'unknown', version line) from `<binary> --version`."""
+    if not path or not os.path.isabs(path) or not os.access(path, os.X_OK):
+        return "unknown", ""
+    try:
+        # Some versions set up a data folder even for --version (Core 32's
+        # bitcoin-node makes ~/.bitcoin with settings.json): point it at a
+        # throwaway one, so asking never leaves anything behind.
+        with tempfile.TemporaryDirectory(prefix="mujina-version.") as tmp:
+            r = subprocess.run([path, "--version", f"-datadir={tmp}"], capture_output=True, text=True,
+                               timeout=10, env={"PATH": "/usr/bin:/bin", "HOME": tmp})
+        first = (r.stdout or r.stderr).splitlines()[0] if (r.stdout or r.stderr) else ""
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return "unknown", ""
+    if "Bitcoin Cash Node" in first:
+        return "bchn", first.strip()
+    if "Bitcoin Core" in first or "Bitcoin Knots" in first:
+        return "core", first.strip()
+    return "unknown", first.strip()
+
+
+def processes():
+    found = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+        except OSError:
+            continue
+        if not argv:
+            continue
+        base = os.path.basename(argv[0])
+        if base not in NODE_BINARIES:
+            continue
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            exe = argv[0] if os.path.isabs(argv[0]) else shutil.which(argv[0]) or argv[0]
+        try:
+            uid = os.stat(f"/proc/{pid}").st_uid
+            user = pwd.getpwuid(uid).pw_name
+        except (OSError, KeyError):
+            user = ""
+        found.append({"pid": int(pid), "argv": argv, "exe": exe, "user": user})
+    return found
+
+
+def units():
+    found = []
+    seen = set()
+    for d in UNIT_DIRS:
+        for path in sorted(glob.glob(os.path.join(d, "*.service"))):
+            name = os.path.basename(path)
+            if name in seen:
+                continue
+            text = read_text(path) or ""
+            m = re.search(r"^\s*ExecStart\s*=\s*[-@:+!]*(\S+)(.*)$", text, re.M)
+            if not m or os.path.basename(m.group(1)) not in NODE_BINARIES:
+                continue
+            seen.add(name)
+            argv = [m.group(1)] + m.group(2).split()
+            user = re.search(r"^\s*User\s*=\s*(\S+)", text, re.M)
+            found.append({"unit": name, "path": path, "argv": argv,
+                          "user": user.group(1) if user else "root"})
+    return found
+
+
+def unit_active(name):
+    try:
+        r = subprocess.run(["systemctl", "is-active", name], capture_output=True,
+                           text=True, timeout=10)
+        return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def home_of(user):
+    try:
+        return pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return None
+
+
+def describe(datadir, conf_path, args, exe, mujina):
+    text = read_text(conf_path) if conf_path else None
+    top, sections, multi = parse_conf(text or "")
+    chain = chain_of(top, args)
+    values = dict(top)
+    values.update(sections.get(chain, {}))
+    values.update({k: v for k, v in args.items() if k not in ("datadir", "conf")})
+    netdir = os.path.join(datadir, CHAIN_DIRS.get(chain, "")) if datadir else None
+    if netdir and netdir.endswith("/"):
+        netdir = netdir[:-1]
+    rpcport = values.get("rpcport")
+    try:
+        rpcport = int(rpcport) if rpcport else RPC_PORTS.get(chain, 8332)
+    except ValueError:
+        rpcport = RPC_PORTS.get(chain, 8332)
+    cookie = values.get("rpccookiefile")
+    if cookie and not os.path.isabs(cookie) and netdir:
+        cookie = os.path.join(netdir, cookie)
+    if not cookie and netdir:
+        cookie = os.path.join(netdir, ".cookie")
+    ipcbind = [v for (s, k), vs in multi.items() if k == "ipcbind" and s in (None, chain) for v in vs]
+    if "ipcbind" in args:
+        ipcbind.append(args["ipcbind"])
+    socket_path = None
+    for b in ipcbind:
+        if b == "unix" and netdir:
+            socket_path = os.path.join(netdir, "node.sock")
+        elif b.startswith("unix:"):
+            p = b[5:]
+            socket_path = p if os.path.isabs(p) else os.path.join(netdir or "", p)
+    kind, version = binary_kind(exe)
+    rpcauth_users = sorted({v.split(":", 1)[0] for (s, k), vs in multi.items()
+                            if k == "rpcauth" and s in (None, chain) for v in vs})
+    try:
+        st = os.stat(datadir) if datadir else None
+        owner = pwd.getpwuid(st.st_uid).pw_name if st else ""
+        group = grp.getgrgid(st.st_gid).gr_name if st else ""
+    except (OSError, KeyError):
+        owner = group = ""
+    cookie_ok = bool(cookie and os.path.exists(cookie) and may(cookie, mujina, 4)
+                     and reachable(cookie, mujina)[0])
+    sock_ok = bool(socket_path and os.path.exists(socket_path)
+                   and stat.S_ISSOCK(os.stat(socket_path).st_mode)
+                   and may(socket_path, mujina, 2) and reachable(socket_path, mujina)[0])
+    return {
+        "type": kind,
+        "version": version,
+        "binary": exe or "",
+        "datadir": datadir or "",
+        "conf": conf_path or "",
+        "conf_found": text is not None,
+        "chain": chain,
+        "netdir": netdir or "",
+        "rpc_port": rpcport,
+        "rpc_bind": values.get("rpcbind", ""),
+        "rpc_allowip": values.get("rpcallowip", ""),
+        "rpcuser_set": "rpcuser" in values,
+        "rpcauth_users": rpcauth_users,
+        "rpccookieperms": values.get("rpccookieperms", ""),
+        "cookie": cookie or "",
+        "cookie_exists": bool(cookie and os.path.exists(cookie)),
+        "cookie_readable_by_mujina": cookie_ok,
+        "ipcbind": ipcbind,
+        "ipc_socket": socket_path or "",
+        "ipc_socket_exists": bool(socket_path and os.path.exists(socket_path)),
+        "ipc_socket_usable_by_mujina": sock_ok,
+        "prune": values.get("prune", "0"),
+        "txindex": values.get("txindex", "0"),
+        "server": values.get("server", ""),
+        "disablewallet": values.get("disablewallet", ""),
+        "owner": owner,
+        "group": group,
+    }
+
+
+def datadir_from(args, user):
+    datadir = args.get("datadir")
+    conf = args.get("conf")
+    if not datadir:
+        h = home_of(user) if user else None
+        datadir = os.path.join(h, ".bitcoin") if h else None
+    if conf and not os.path.isabs(conf) and datadir:
+        conf = os.path.join(datadir, conf)
+    if not conf and datadir:
+        conf = os.path.join(datadir, "bitcoin.conf")
+    return datadir, conf
+
+
+def scan():
+    mujina = user_ids(MUJINA_USER)
+    nodes = {}
+
+    def add(key, entry):
+        if key in nodes:
+            for k, v in entry.items():
+                if v and not nodes[key].get(k):
+                    nodes[key][k] = v
+        else:
+            nodes[key] = entry
+
+    for p in processes():
+        args = parse_args(p["argv"])
+        datadir, conf = datadir_from(args, p["user"])
+        d = describe(datadir, conf, args, p["exe"], mujina)
+        d.update({"running": True, "pid": p["pid"], "run_as": p["user"], "found_by": "process"})
+        add(os.path.realpath(datadir or f"pid{p['pid']}"), d)
+    for u in units():
+        args = parse_args(u["argv"])
+        datadir, conf = datadir_from(args, u["user"])
+        d = describe(datadir, conf, args, u["argv"][0], mujina)
+        d.update({"unit": u["unit"], "unit_state": unit_active(u["unit"]),
+                  "run_as": u["user"], "found_by": "systemd"})
+        add(os.path.realpath(datadir or u["unit"]), d)
+    candidates = ["/var/lib/bitcoind", "/var/lib/bitcoin", "/var/lib/bchn",
+                  "/var/lib/bitcoin-cash", "/root/.bitcoin"]
+    candidates += sorted(glob.glob("/home/*/.bitcoin")) + sorted(glob.glob("/home/*/.bitcoin-cash"))
+    for c in candidates:
+        if not os.path.isdir(c):
+            continue
+        # A node's folder has its config or its blocks (here, or in a chain
+        # subfolder); anything else is not a node.
+        marks = ["bitcoin.conf", "blocks"] + [os.path.join(n, "blocks") for n in ("testnet3", "testnet4", "signet", "regtest")]
+        if not any(os.path.exists(os.path.join(c, m)) for m in marks):
+            continue
+        key = os.path.realpath(c)
+        conf = os.path.join(c, "bitcoin.conf")
+        d = describe(c, conf, {}, "", mujina)
+        d.update({"found_by": "folder"})
+        add(key, d)
+    # Match units to running processes by data folder; a running node with a
+    # unit can be restarted through it.
+    result = []
+    for i, (key, n) in enumerate(sorted(nodes.items())):
+        n["id"] = hashlib.sha256(key.encode()).hexdigest()[:12]
+        n.setdefault("running", False)
+        result.append(n)
+    return {"ok": True, "as_root": os.geteuid() == 0, "mujina_user": MUJINA_USER,
+            "mujina_user_exists": mujina is not None, "nodes": result,
+            "scanned_at": int(time.time())}
+
+
+def describe_one(req):
+    conf = req.get("conf") or ""
+    datadir = req.get("datadir") or (os.path.dirname(conf) if conf else "")
+    if not datadir or not os.path.isabs(datadir):
+        fail("give an absolute data folder or bitcoin.conf path")
+    if not os.path.isdir(datadir):
+        fail(f"{datadir} is not a folder (or is not readable)")
+    conf = conf or os.path.join(datadir, "bitcoin.conf")
+    key = os.path.realpath(datadir)
+    # A running node or unit with this folder tells the software and unit.
+    for n in scan()["nodes"]:
+        if os.path.realpath(n["datadir"] or "/nonexistent") == key:
+            return {"ok": True, "node": n}
+    n = describe(datadir, conf, {}, "", user_ids(MUJINA_USER))
+    n.update({"found_by": "typed", "running": False,
+              "id": hashlib.sha256(key.encode()).hexdigest()[:12]})
+    return {"ok": True, "node": n}
+
+
+# ---------------------------------------------------------------------------
+# Changes
+# ---------------------------------------------------------------------------
+
+def find_node(node_id, datadir=""):
+    for n in scan()["nodes"]:
+        if n["id"] == node_id:
+            return n
+    # A node typed in by hand (not running, not in a usual folder).
+    if datadir and os.path.isabs(datadir) and os.path.isdir(datadir):
+        n = describe_one({"datadir": datadir})["node"]
+        if n["id"] == node_id:
+            return n
+    fail(f"no node {node_id} found on this machine")
+
+
+def conf_with(text, key, value, section):
+    """bitcoin.conf text with key=value set at the top level (section None)
+    or in [section]. Single-value keys keep one line; ipcbind adds a line
+    unless the value is there; rpcauth replaces only Mujina's own line."""
+    if key in NEVER:
+        fail(f"{key} is never written")
+    lines = text.splitlines()
+    current = None
+    in_scope = []           # line indexes of `key` in the target scope
+    scope_end = None        # where to add a line to the target scope
+    first_header = None
+    section_seen = False
+    for i, ln in enumerate(lines):
+        st = ln.strip()
+        if st.startswith("[") and st.endswith("]"):
+            if first_header is None:
+                first_header = i
+            if current == section and section is not None:
+                scope_end = i
+            current = st[1:-1].strip()
+            if current == section:
+                section_seen = True
+            continue
+        m = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*=\s*(.*?)\s*$", ln.split("#", 1)[0])
+        if m and m.group(1) == key and current == section:
+            in_scope.append((i, m.group(2)))
+    if section is None:
+        insert_at = first_header if first_header is not None else len(lines)
+    elif section_seen:
+        insert_at = scope_end if scope_end is not None else len(lines)
+    else:
+        lines += ["", f"[{section}]"]
+        insert_at = len(lines)
+    new_line = f"{key}={value}"
+    if key == "rpcauth":
+        mine = [i for i, v in in_scope if v.startswith("mujina:")]
+        for i in reversed(mine):
+            del lines[i]
+            if i < insert_at:
+                insert_at -= 1
+        lines.insert(insert_at, new_line)
+    elif key == "ipcbind":
+        if any(v == value for _, v in in_scope):
+            return text
+        lines.insert(insert_at, new_line)
+    else:
+        if in_scope and all(v == value for _, v in in_scope) and len(in_scope) == 1:
+            return text
+        if in_scope:
+            first = in_scope[0][0]
+            for i, _ in reversed(in_scope):
+                del lines[i]
+            lines.insert(first, new_line)
+        else:
+            lines.insert(insert_at, new_line)
+    return "\n".join(lines) + "\n"
+
+
+def rpcauth_line(user, password):
+    # The salt comes from the (random, single-use) password, so the plan the
+    # page confirmed and the change made are the same text.
+    salt = hashlib.sha256(b"mujina-rpcauth-salt" + password.encode()).hexdigest()[:32]
+    h = hmac.new(salt.encode(), password.encode(), hashlib.sha256).hexdigest()
+    return f"{user}:{salt}${h}"
+
+
+def plan(req):
+    """The change a fix makes, without making it."""
+    fix = req.get("fix")
+    node = find_node(req.get("node", ""), req.get("datadir", ""))
+    steps = []
+    section = node["chain"] if node["chain"] != "main" else None
+    conf = node["conf"]
+    if fix in ("ipcbind", "cookie_group", "server", "rpcauth"):
+        if not conf:
+            fail("the node's bitcoin.conf was not found")
+        before = read_text(conf) if os.path.exists(conf) else ""
+        if before is None:
+            fail(f"cannot read {conf}")
+        after = before
+        secret = None
+        if fix == "ipcbind":
+            after = conf_with(before, "ipcbind", "unix", section)
+        elif fix == "cookie_group":
+            after = conf_with(before, "rpccookieperms", "group", section)
+        elif fix == "server":
+            after = conf_with(before, "server", "1", section)
+        elif fix == "rpcauth":
+            secret = req.get("rpc_password", "")
+            if len(secret) < 24 or not re.fullmatch(r"[A-Za-z0-9_-]+", secret):
+                fail("rpcauth needs a random rpc_password from Mujina (24+ letters, digits, _ or -)")
+            after = conf_with(before, "rpcauth", rpcauth_line("mujina", secret), section)
+        diff = "".join(difflib.unified_diff(
+            before.splitlines(True), after.splitlines(True), conf, conf + " (new)"))
+        if after == before:
+            diff = ""
+        if diff:
+            steps.append({"do": "write_conf", "path": conf, "diff": diff, "text": f"edited {conf}",
+                      "sha_before": hashlib.sha256(before.encode()).hexdigest(),
+                      "after": after})
+        if secret:
+            steps.append({"do": "tell_mujina", "rpc_user": "mujina", "rpc_password": secret})
+    if fix in ("cookie_group", "socket_group"):
+        group = node["group"]
+        if not group or group == "root":
+            fail("the node's data folder belongs to root's group; run the node as its own user first")
+        steps.append({"do": "add_group", "user": MUJINA_USER, "group": group,
+                      "text": f"usermod -aG {group} {MUJINA_USER}"})
+        dirs = [node["datadir"]]
+        if node["netdir"] and node["netdir"] != node["datadir"]:
+            dirs.append(node["netdir"])
+        for d in dirs:
+            steps.append({"do": "chmod_gx", "path": d, "text": f"chmod g+x {d}"})
+    if fix == "socket_group":
+        sock = node.get("ipc_socket")
+        if not sock:
+            fail("the node has no IPC socket (ipcbind=unix): fix that first")
+        if not re.fullmatch(r"/[A-Za-z0-9._/-]+", sock):
+            fail(f"unusual socket path {sock!r}")
+        steps.append({"do": "socket_perm", "path": sock, "group": node["group"],
+                      "text": f"chgrp {node['group']} {sock}; chmod 0660 {sock}"})
+        if node.get("unit"):
+            dropin = f"/etc/systemd/system/{node['unit']}.d/50-mujina-ipc.conf"
+            body = ("[Service]\n# Written by Mujina's node helper: Bitcoin Core makes its IPC socket\n"
+                    "# owner-only (umask 0077); let the node's group (Mujina) use it.\n"
+                    f"ExecStartPost=+/bin/sh -c '( for i in $$(seq 1800); do if [ -S {sock} ]; then "
+                    f"chgrp {node['group']} {sock}; chmod 0660 {sock}; exit 0; fi; sleep 1; done ) &'\n")
+            steps.append({"do": "dropin", "path": dropin, "body": body,
+                          "text": f"{dropin}: after each start, chgrp {node['group']} + chmod 0660 the socket"})
+        else:
+            steps.append({"do": "manual_restart",
+                          "text": "The node has no systemd unit here: after each restart of the node, "
+                                  f"run chgrp {node['group']} {sock}; chmod 0660 {sock}"})
+    if fix in ("ipcbind", "cookie_group", "server", "rpcauth"):
+        if node.get("unit"):
+            steps.append({"do": "restart", "unit": node["unit"],
+                          "text": f"systemctl restart {node['unit']}",
+                          "warning": "A full node can take several minutes to stop and start "
+                                     "again (longer on a slow disk); it does not mine or relay "
+                                     "blocks meanwhile."})
+        else:
+            steps.append({"do": "manual_restart",
+                          "text": "Restart the node yourself (it has no systemd unit here)."})
+    if not steps:
+        fail(f"unknown fix '{fix}'")
+    public = [{k: v for k, v in s.items() if k not in ("after", "rpc_password", "body")} for s in steps]
+    token = hashlib.sha256(json.dumps(public, sort_keys=True).encode()).hexdigest()[:16]
+    return {"ok": True, "node": node["id"], "fix": fix, "steps": steps, "public": public,
+            "token": token}
+
+
+def need_root():
+    if os.geteuid() != 0:
+        fail("this needs root (run through sudo)")
+
+
+def wait_active(unit, seconds=90):
+    end = time.time() + seconds
+    state = ""
+    while time.time() < end:
+        state = unit_active(unit)
+        if state == "active":
+            return True, state
+        if state == "failed":
+            return False, state
+        time.sleep(2)
+    return False, state
+
+
+def apply(req):
+    need_root()
+    p = plan(req)
+    # The page confirmed exactly this change.
+    if req.get("token") != p["token"]:
+        fail("the change is no longer the one confirmed (the node or its config changed); look again")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    bdir = os.path.join(BACKUP_ROOT, f"{stamp}-{p['fix']}")
+    os.makedirs(bdir, mode=0o700, exist_ok=True)
+    manifest = {"fix": p["fix"], "node": p["node"], "at": int(time.time()), "undo": []}
+    done = []
+    secret = None
+    regroup = False
+    try:
+        for s in p["steps"]:
+            if s["do"] == "write_conf":
+                cur = read_text(s["path"]) if os.path.exists(s["path"]) else ""
+                if hashlib.sha256((cur or "").encode()).hexdigest() != s["sha_before"]:
+                    raise RuntimeError(f"{s['path']} changed meanwhile")
+                if os.path.exists(s["path"]):
+                    shutil.copy2(s["path"], os.path.join(bdir, "bitcoin.conf"))
+                    st = os.stat(s["path"])
+                    manifest["undo"].append({"restore": s["path"], "from": os.path.join(bdir, "bitcoin.conf")})
+                else:
+                    st = None
+                    manifest["undo"].append({"remove": s["path"]})
+                tmp = s["path"] + ".mujina-tmp"
+                with open(tmp, "w") as f:
+                    f.write(s["after"])
+                if st:
+                    os.chown(tmp, st.st_uid, st.st_gid)
+                    os.chmod(tmp, stat.S_IMODE(st.st_mode))
+                os.replace(tmp, s["path"])
+                # check: the file says what it should
+                if read_text(s["path"]) != s["after"]:
+                    raise RuntimeError("bitcoin.conf did not read back as written")
+            elif s["do"] == "tell_mujina":
+                secret = {"rpc_user": s["rpc_user"], "rpc_password": s["rpc_password"]}
+            elif s["do"] == "add_group":
+                ids = user_ids(s["user"])
+                gid = grp.getgrnam(s["group"]).gr_gid
+                if ids and gid not in ids[1]:
+                    subprocess.run(["usermod", "-aG", s["group"], s["user"]], check=True)
+                    regroup = True
+                    manifest["undo"].append({"gpasswd_remove": [s["user"], s["group"]]})
+            elif s["do"] == "chmod_gx":
+                st = os.stat(s["path"])
+                if not st.st_mode & stat.S_IXGRP:
+                    os.chmod(s["path"], stat.S_IMODE(st.st_mode) | stat.S_IXGRP)
+                    manifest["undo"].append({"chmod": s["path"], "mode": stat.S_IMODE(st.st_mode)})
+            elif s["do"] == "dropin":
+                os.makedirs(os.path.dirname(s["path"]), exist_ok=True)
+                if os.path.exists(s["path"]):
+                    shutil.copy2(s["path"], os.path.join(bdir, "dropin.conf"))
+                    manifest["undo"].append({"restore": s["path"], "from": os.path.join(bdir, "dropin.conf")})
+                else:
+                    manifest["undo"].append({"remove": s["path"]})
+                with open(s["path"], "w") as f:
+                    f.write(s["body"])
+                subprocess.run(["systemctl", "daemon-reload"], check=True)
+                manifest["undo"].append({"daemon_reload": True})
+            elif s["do"] == "socket_perm":
+                st = os.stat(s["path"])
+                manifest["undo"].append({"chmod": s["path"], "mode": stat.S_IMODE(st.st_mode)})
+                manifest["undo"].append({"chgrp": s["path"], "gid": st.st_gid})
+                os.chown(s["path"], -1, grp.getgrnam(s["group"]).gr_gid)
+                os.chmod(s["path"], 0o660)
+                if stat.S_IMODE(os.stat(s["path"]).st_mode) != 0o660:
+                    raise RuntimeError("the socket's mode did not change")
+            elif s["do"] == "restart":
+                manifest["undo"].append({"restart": s["unit"]})
+                subprocess.run(["systemctl", "restart", "--no-block", s["unit"]], check=True)
+                ok, state = wait_active(s["unit"])
+                if not ok:
+                    raise RuntimeError(f"{s['unit']} did not come back after the change ({state})")
+            done.append(s.get("text") or s["do"])
+    except Exception as e:  # roll back whatever was done
+        with open(os.path.join(bdir, "manifest.json"), "w") as f:
+            json.dump(manifest, f, indent=1)
+        undone = undo(manifest)
+        out({"ok": False, "error": str(e), "rolled_back": undone, "done": done,
+             "backup": bdir}, 1)
+    with open(os.path.join(bdir, "manifest.json"), "w") as f:
+        json.dump(manifest, f, indent=1)
+    # A new group only reaches Mujina's process when it starts again.
+    res = {"ok": True, "done": done, "backup": bdir, "restart_mujina": regroup}
+    if secret:
+        res.update(secret)
+    out(res)
+
+
+def undo(manifest):
+    undone = []
+    restart = None
+    for u in reversed(manifest.get("undo", [])):
+        try:
+            if "restore" in u:
+                shutil.copy2(u["from"], u["restore"])
+                undone.append(f"restored {u['restore']}")
+            elif "remove" in u:
+                if os.path.exists(u["remove"]):
+                    os.remove(u["remove"])
+                undone.append(f"removed {u['remove']}")
+            elif "gpasswd_remove" in u:
+                subprocess.run(["gpasswd", "-d", *u["gpasswd_remove"]], capture_output=True)
+                undone.append(f"took {u['gpasswd_remove'][0]} out of {u['gpasswd_remove'][1]}")
+            elif "chgrp" in u:
+                os.chown(u["chgrp"], -1, u["gid"])
+                undone.append(f"group of {u['chgrp']} put back")
+            elif "chmod" in u:
+                os.chmod(u["chmod"], u["mode"])
+                undone.append(f"mode of {u['chmod']} back to {oct(u['mode'])}")
+            elif "daemon_reload" in u:
+                subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+            elif "restart" in u:
+                restart = u["restart"]
+        except OSError as e:
+            undone.append(f"could not undo {u}: {e}")
+    if restart:
+        subprocess.run(["systemctl", "restart", "--no-block", restart], capture_output=True)
+        undone.append(f"restarted {restart}")
+    return undone
+
+
+def rollback(req):
+    need_root()
+    name = os.path.basename(req.get("backup", ""))
+    path = os.path.join(BACKUP_ROOT, name, "manifest.json")
+    text = read_text(path)
+    if not name or text is None:
+        fail("no such backup")
+    out({"ok": True, "undone": undo(json.loads(text))})
+
+
+def backups():
+    items = []
+    for d in sorted(glob.glob(os.path.join(BACKUP_ROOT, "*")), reverse=True):
+        m = read_text(os.path.join(d, "manifest.json"))
+        if m:
+            j = json.loads(m)
+            items.append({"backup": os.path.basename(d), "fix": j.get("fix"), "at": j.get("at")})
+    out({"ok": True, "backups": items})
+
+
+def main():
+    if len(sys.argv) != 2:
+        fail("usage: mujina-node-helper scan|plan|apply|rollback|backups  (JSON request on stdin)")
+    verb = sys.argv[1]
+    req = {}
+    if verb in ("plan", "apply", "rollback", "describe"):
+        try:
+            req = json.loads(sys.stdin.read() or "{}")
+        except ValueError:
+            fail("the request is not JSON")
+    if verb == "scan":
+        out(scan())
+    elif verb == "plan":
+        p = plan(req)
+        out({"ok": True, "node": p["node"], "fix": p["fix"], "steps": p["public"],
+             "token": p["token"]})
+    elif verb == "apply":
+        apply(req)
+    elif verb == "rollback":
+        rollback(req)
+    elif verb == "backups":
+        backups()
+    elif verb == "describe":
+        out(describe_one(req))
+    else:
+        fail(f"unknown verb {verb}")
+
+
+if __name__ == "__main__":
+    main()

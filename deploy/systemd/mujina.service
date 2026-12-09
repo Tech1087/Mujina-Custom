@@ -1,0 +1,43 @@
+# Mujina (installed by deploy/install.sh). Settings: /etc/mujina/mujina.env.
+[Unit]
+Description=Mujina Bitcoin miner (NerdQX / NerdQAxe++ over USB)
+Documentation=https://github.com/Tech1087/Mujina-Custom
+Wants=network-online.target
+# After the nodes this installer may have set up, so the first connect
+# usually succeeds; Mujina keeps retrying on its own either way.
+After=network-online.target bitcoind.service bchn.service
+# Never give up restarting.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=mujina
+Group=mujina
+# Boards: the serial ports (dialout). The web page's Logs tab reads the
+# journal (systemd-journal).
+SupplementaryGroups=dialout systemd-journal
+EnvironmentFile=/etc/mujina/mujina.env
+Environment=MUJINA_ENV_FILE=/etc/mujina/mujina.env
+Environment=MUJINA_REPO_DIR=/opt/mujina/current
+Environment=MUJINA_LOG_JOURNAL_UNIT=mujina.service
+WorkingDirectory=/var/lib/mujina
+ExecStart=/opt/mujina/current/bin/mujina-minerd
+# The web page restarts Mujina by exiting; systemd brings it back.
+Restart=always
+RestartSec=3
+# SIGINT is Mujina's clean stop: every fan to 100%, chips parked, core rail
+# off. If it ever hangs past the timeout, systemd kills it and the boards'
+# bridge firmware drops the rail when the serial port closes.
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+# Light sandboxing only: the node helper (sudo, one sudoers rule) runs as a
+# child of this service and must see and edit the nodes' files wherever they
+# are, so no ProtectSystem / ProtectHome / PrivateTmp here.
+ProtectKernelTunables=true
+ProtectKernelModules=true
+LockPersonality=true
+RestrictRealtime=true
+
+[Install]
+WantedBy=multi-user.target

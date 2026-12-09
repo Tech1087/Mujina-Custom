@@ -1,0 +1,9 @@
+[Unit]
+Description=Restart Mujina if its boards stop hashing
+After=mujina.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/mujina/mujina.env
+StateDirectory=mujina-watchdog
+ExecStart=/usr/bin/python3 -I /opt/mujina/current/deploy/systemd/mujina-watchdog.py
