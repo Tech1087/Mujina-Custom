@@ -1,5 +1,5 @@
 [workspace]
-members = ["mujina-miner"]
+members = ["mujina-miner", "vendor/bitcoin_core_sv2"]
 resolver = "2"
 
 [workspace.package]
@@ -28,6 +28,7 @@ num_enum = "0.7"
 nusb = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+strum = { version = "0.27", features = ["derive"] }
 test-case = "3.3.1"
 thiserror = "2.0"
 time = { version = "0.3", features = ["macros"] }
@@ -46,6 +47,18 @@ regex = "1.10"
 reqwest = { version = "0.12", features = ["json"] }
 rustix = { version = "0.38", features = ["fs", "termios"] }
 slotmap = "1.0"
+# Stratum V2 (SRI). Pinned to the exact release sv2-apps v0.8.0 (pool_sv2)
+# builds against, so both ends of the wire share one protocol implementation.
+stratum-core = "=0.6.0"
+# Bitcoin Core IPC (Cap'n Proto over the node's unix socket). The same
+# library, at the same version, that pool_sv2 in sv2-apps v0.8.0 uses to get
+# templates from Core and submit solved blocks back. Needs `capnp` to build.
+#
+# Vendored: 0.6.0 as published, plus a v32x module for Bitcoin Core v32
+# (vendor/bitcoin_core_sv2/MUJINA.md). Switch back to the crates.io release
+# once one supports Core v32.
+bitcoin_core_sv2 = { path = "vendor/bitcoin_core_sv2", version = "0.6.0" }
+async-channel = "1.5"
 udev = "0.9"
 utoipa = "6.0"
 utoipa-axum = "0.3"

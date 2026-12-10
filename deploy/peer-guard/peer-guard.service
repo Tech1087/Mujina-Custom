@@ -1,0 +1,17 @@
+# peer-guard (optional; `sudo mujinactl peer-guard on`). Keeps bad peers off
+# the nodes linked in Mujina's web page. Runs as root to read the nodes'
+# logs and add firewall blocks; can write only its own folder.
+[Unit]
+Description=peer-guard: ban bad peers on the linked nodes
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=MUJINA_ENV_FILE=/etc/mujina/mujina.env
+Environment=PEER_GUARD_DIR=/var/lib/mujina/peer-guard
+ExecStart=/usr/bin/python3 -I /opt/mujina/current/deploy/peer-guard/peer-guard.py run
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mujina/peer-guard /etc/ufw /run /var/lib/ufw
+ProtectHome=read-only
+PrivateTmp=true
+NoNewPrivileges=true

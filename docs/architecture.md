@@ -124,9 +124,8 @@ filters them against the pool target, and sends the pool-worthy ones
 to the originating source.
 
 **HashThreads** are how the scheduler sees hashing workers. A board
-exposes one or more of them: a single-chip Bitaxe exposes one, a
-multi-chip chain exposes one per chain, the CPU backend exposes one
-per configured thread. Whatever shape a board takes internally, the
+exposes one or more of them: a multi-chip chain exposes one per chain
+(the NerdQX and NerdQAxe++ have one). Whatever shape a board takes internally, the
 scheduler sees a uniform interface for handing out work and receiving
 shares.
 
@@ -187,30 +186,31 @@ reflect live changes without polling.
 
 The server binds to localhost by default. There's no authentication,
 so binding to a public address would be unsafe; the daemon logs a
-warning when started with a non-loopback bind.
+warning when started with a non-loopback bind. The web UI (`console/`)
+has its own listener (`MUJINA_UI_LISTEN`, default `0.0.0.0:8088`) that
+serves the page and the same API for the LAN.
 
 ## Example compositions
 
-Three boards are implemented today, each using the abstractions
-differently.
+This build drives two boards and one development stand-in, each using the
+abstractions the same way.
 
-**Bitaxe Gamma**, a single-chip board:
-- ASICs: 1 BM1370 (BM13xx family)
+**NerdQX** and **NerdQAxe++ Rev 6.1** (one driver, `board/nerd.rs`, with a
+`BoardProfile` each in `board/profile.rs`):
+- ASICs: 4 BM1370 on one chain
+- HashThreads exposed: 1 (one thread drives the chain; per-chip clocks,
+  version rolling and counters underneath it)
+- Peripherals: TPS53647 core regulator, EMC2302 fans, TMP1075 board and
+  regulator sensors; on the NerdQX also a TMP451 behind a TMUX1109 for each
+  chip's thermal diode
+- Management channel: bitaxe-raw protocol over USB serial (nerdqx-raw,
+  nerdqaxe-raw)
+
+**Simulated NerdQX** (`--features sim`, `MUJINA_SIM=1`), a virtual board:
+- ASICs: none; one CPU thread hashes so real shares come back
 - HashThreads exposed: 1
-- Peripherals: EMC2101 fan controller, TPS546 power regulator
-- Management channel: RHAP over USB serial
+- Telemetry and commands modelled on a NerdQX, so the tuner and the web
+  UI can be exercised without hardware
 
-**EmberOne00**, a multi-chip chain:
-- ASICs: 12 BM1362 (BM13xx family)
-- HashThreads exposed: 1 (one thread drives the chain)
-- Peripherals: TMP1075 / TMP451 temperature sensors, RGB status LED
-- Management channel: RHAP over USB serial
-
-**CPU backend**, a virtual board:
-- ASICs: none; software SHA-256 instead
-- HashThreads exposed: N (configurable)
-- Peripherals: none
-- Management channel: none
-
-All three slot into the same scheduler, API, and job sources. That's
+All of them slot into the same scheduler, API, and job sources. That's
 the point of the abstractions above.

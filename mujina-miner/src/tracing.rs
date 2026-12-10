@@ -8,6 +8,7 @@
 //! `warn!()`, and `error!()` macros.
 
 use std::fmt;
+use std::sync::OnceLock;
 use time::OffsetDateTime;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
@@ -19,7 +20,8 @@ use tracing_subscriber::{
         time::FormatTime,
     },
     prelude::*,
-    registry::LookupSpan,
+    registry::{LookupSpan, Registry},
+    reload,
 };
 
 pub mod prelude {
@@ -30,24 +32,134 @@ pub mod prelude {
 /// Initialize logging.
 ///
 /// If running under systemd, use journald; otherwise fall back to
-/// stdout.
+/// stdout. The filter sits behind a reload handle so the dashboard can
+/// switch between normal and debug logging at runtime ([`set_log_mode`]).
+/// The level at start is MUJINA_LOG's alone: the console's switch saves its
+/// choice there, so the switch and mujina.env can't disagree after a
+/// restart. (Builds before 2026-12-07 also kept the switch in
+/// mujina-logging.json, which then overrode MUJINA_LOG; it is removed.)
 pub fn init() {
-    if !journald::try_init() {
-        init_stdout();
+    let _ = std::fs::remove_file(mode_path());
+    let mode = mode_from_env(std::env::var("MUJINA_LOG").ok().as_deref());
+    let (filter, handle) = reload::Layer::new(filter_for(mode));
+    let _ = RELOAD.set(LogControl {
+        handle,
+        mode: std::sync::Mutex::new(mode),
+    });
+    if let Some(filter) = journald::try_init(filter) {
+        init_stdout(filter);
     }
+    if mode == LogMode::Debug {
+        tracing::info!(
+            "Debug logging is on (MUJINA_LOG); switch it off in the web console's Settings"
+        );
+    }
+}
+
+/// Debug when MUJINA_LOG sets the whole crate to debug or trace.
+fn mode_from_env(mujina_log: Option<&str>) -> LogMode {
+    let verbose = elements(mujina_log).any(|d| {
+        is_bare_level(d)
+            && d.parse::<LevelFilter>()
+                .is_ok_and(|l| l >= LevelFilter::DEBUG)
+    });
+    if verbose {
+        LogMode::Debug
+    } else {
+        LogMode::Normal
+    }
+}
+
+/// MUJINA_LOG without a crate-wide debug or trace (what Normal means while
+/// the process still carries the MUJINA_LOG it started with).
+fn without_verbose(mujina_log: &str) -> String {
+    elements(Some(mujina_log))
+        .filter(|d| {
+            !(is_bare_level(d)
+                && d.parse::<LevelFilter>()
+                    .is_ok_and(|l| l >= LevelFilter::DEBUG))
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Normal or debug logging.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LogMode {
+    /// The usual filter: built-in defaults, RUST_LOG, MUJINA_LOG.
+    #[default]
+    Normal,
+    /// The usual filter plus `debug` for all of mujina.
+    Debug,
+}
+
+type FilterHandle = reload::Handle<EnvFilter, Registry>;
+
+struct LogControl {
+    handle: FilterHandle,
+    mode: std::sync::Mutex<LogMode>,
+}
+
+static RELOAD: OnceLock<LogControl> = OnceLock::new();
+
+fn filter_for(mode: LogMode) -> EnvFilter {
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let mut mujina_log = without_verbose(&std::env::var("MUJINA_LOG").ok().unwrap_or_default());
+    if mode == LogMode::Debug {
+        // Later directives win, so this lifts the whole crate to debug
+        // without losing anything finer (e.g. a module at trace) that
+        // MUJINA_LOG already asked for.
+        mujina_log = if mujina_log.trim().is_empty() {
+            "debug".to_string()
+        } else {
+            format!("debug,{mujina_log}")
+        };
+    }
+    filter_string(rust_log.as_deref(), Some(&mujina_log))
+        .parse()
+        .expect("invalid directive in RUST_LOG or MUJINA_LOG")
+}
+
+fn mode_path() -> std::path::PathBuf {
+    crate::config::state_dir().join("mujina-logging.json")
+}
+
+/// The logging mode in effect.
+pub fn log_mode() -> LogMode {
+    RELOAD
+        .get()
+        .map(|c| *c.mode.lock().unwrap_or_else(|e| e.into_inner()))
+        .unwrap_or_default()
+}
+
+/// Switch logging mode now. The web console saves the choice in
+/// mujina.env (MUJINA_LOG) for the next start.
+pub fn set_log_mode(mode: LogMode) -> Result<(), String> {
+    let control = RELOAD
+        .get()
+        .ok_or_else(|| "logging is not initialized".to_string())?;
+    control
+        .handle
+        .reload(filter_for(mode))
+        .map_err(|e| e.to_string())?;
+    *control.mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    tracing::info!(mode = ?mode, "Logging mode changed");
+    Ok(())
 }
 
 /// Default log filter: WARN for third-party crates, INFO for ours.
 const DEFAULT_LOG_FILTER: &str = "warn,mujina_miner=info";
-
-/// Build an `EnvFilter` from the defaults, RUST_LOG, and MUJINA_LOG.
-fn build_env_filter() -> EnvFilter {
-    let rust_log = std::env::var("RUST_LOG").ok();
-    let mujina_log = std::env::var("MUJINA_LOG").ok();
-    filter_string(rust_log.as_deref(), mujina_log.as_deref())
-        .parse()
-        .expect("invalid directive in RUST_LOG or MUJINA_LOG")
-}
 
 /// Combine the built-in defaults, RUST_LOG, and MUJINA_LOG into one
 /// EnvFilter directive string.
@@ -114,21 +226,21 @@ mod journald {
     use super::prelude::*;
 
     /// If running under systemd journal, install a journald subscriber
-    /// and return `true`. Otherwise return `false`.
-    pub fn try_init() -> bool {
+    /// and return `None`. Otherwise hand the filter back.
+    pub fn try_init(filter: super::ReloadFilter) -> Option<super::ReloadFilter> {
         if !stderr_is_journal_stream() {
-            return false;
+            return Some(filter);
         }
 
         if let Ok(layer) = tracing_journald::layer() {
             tracing_subscriber::registry()
-                .with(super::build_env_filter())
+                .with(filter)
                 .with(layer)
                 .init();
-            true
+            None
         } else {
             error!("Failed to initialize journald logging, using stdout.");
-            false
+            Some(filter)
         }
     }
 
@@ -178,16 +290,16 @@ mod journald {
 
 #[cfg(not(target_os = "linux"))]
 mod journald {
-    pub fn try_init() -> bool {
-        false
+    pub fn try_init(filter: super::ReloadFilter) -> Option<super::ReloadFilter> {
+        Some(filter)
     }
 }
 
-fn init_stdout() {
-    let env_filter = build_env_filter();
+type ReloadFilter = reload::Layer<EnvFilter, Registry>;
 
+fn init_stdout(filter: ReloadFilter) {
     tracing_subscriber::registry()
-        .with(env_filter)
+        .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_timer(LocalTimer)
@@ -351,6 +463,19 @@ mod tests {
             .split(',')
             .find(|d| d.starts_with("mujina_miner="))
             .expect("defaults contain a miner directive")
+    }
+
+    #[test]
+    fn log_mode_comes_from_mujina_log() {
+        assert_eq!(mode_from_env(None), LogMode::Normal);
+        assert_eq!(mode_from_env(Some("info")), LogMode::Normal);
+        assert_eq!(mode_from_env(Some("debug")), LogMode::Debug);
+        assert_eq!(mode_from_env(Some("trace")), LogMode::Debug);
+        assert_eq!(mode_from_env(Some("board=debug")), LogMode::Normal);
+        // Normal drops only a crate-wide debug or trace
+        assert_eq!(without_verbose("debug"), "");
+        assert_eq!(without_verbose("debug,board=trace"), "board=trace");
+        assert_eq!(without_verbose("warn"), "warn");
     }
 
     #[test]

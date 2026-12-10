@@ -1,0 +1,1012 @@
+#!/usr/bin/env bash
+# mujinactl: install, check, update and look after a Mujina miner.
+#
+#   sudo deploy/install.sh [options]      first install, from a clone of this repo
+#   mujinactl check                       health check (every line that fails says how to fix it)
+#   sudo mujinactl update [--check] [--branch=NAME]
+#                                         newer commits of the fork: build, swap, roll back if it fails
+#   sudo mujinactl update-nodes           newer Bitcoin Core / BCHN releases (verified), for nodes installed here
+#   sudo mujinactl install-nodes [--btc] [--bch] [--prune=MB|full]
+#                                         install Bitcoin Core and/or Bitcoin Cash Node (verified downloads)
+#   sudo mujinactl setup-code             the web page's one-time setup code
+#   sudo mujinactl reset-password         forget the admin password; prints a new setup code
+#   sudo mujinactl https on|off           HTTPS for the web page (self-signed certificate)
+#   sudo mujinactl peer-guard on|off|status
+#   mujinactl logs                        follow Mujina's log
+#   sudo mujinactl uninstall [--purge]    remove Mujina (never the nodes or their data)
+#   mujinactl version
+#
+# Nothing here is specific to one machine: ports are detected or asked,
+# nodes are linked in the web page (Settings -> Mining source), not here.
+# Supported: Ubuntu 24.04 (desktop or server), x86_64 or aarch64.
+#
+# Safe to run again. Every step that stops says which line, and cleans up
+# what it made in temporary folders.
+
+set -Eeuo pipefail
+shopt -s inherit_errexit 2>/dev/null || true
+umask 022
+
+PROG=mujinactl
+VERSION_FILE=/opt/mujina/current/VERSION
+OPT=/opt/mujina
+ETC=/etc/mujina
+ENV_FILE=$ETC/mujina.env
+STATE=/var/lib/mujina
+HELPER=/usr/local/libexec/mujina/mujina-node-helper
+SUDOERS=/etc/sudoers.d/mujina
+UDEV_RULE=/etc/udev/rules.d/60-mujina-boards.rules
+RUST_HOME=$OPT/rust
+MJ_USER=mujina
+NODE_OPT_CORE=/opt/bitcoin-core
+NODE_OPT_BCHN=/opt/bchn
+UA="mujinactl/1 (+https://github.com/Tech1087/Mujina-Custom)"
+
+# Node release sources (override to test).
+CORE_DIST_URL="${CORE_DIST_URL:-https://bitcoincore.org/bin}"
+GUIX_KEYS_URL="${GUIX_KEYS_URL:-https://raw.githubusercontent.com/bitcoin-core/guix.sigs/main/builder-keys}"
+CORE_BUILDER_KEYS=(fanquake achow101 glozow guggero willcl-ark Sjors)
+BCHN_RELEASES_API="${BCHN_RELEASES_API:-https://api.github.com/repos/bitcoin-cash-node/bitcoin-cash-node/releases/latest}"
+BCHN_DL_URL="${BCHN_DL_URL:-https://github.com/bitcoin-cash-node/bitcoin-cash-node/releases/download}"
+BCHN_SIGS_API="${BCHN_SIGS_API:-https://gitlab.com/api/v4/projects/bitcoin-cash-node%2Fannouncements/repository/tree}"
+BCHN_SIGS_RAW="${BCHN_SIGS_RAW:-https://gitlab.com/bitcoin-cash-node/announcements/-/raw/master/release-sigs}"
+BCHN_KEYS_URL="${BCHN_KEYS_URL:-https://gitlab.com/bitcoin-cash-node/bitcoin-cash-node/-/raw/master/contrib/gitian-signing/pubkeys.txt}"
+BCHN_FPRS_URL="${BCHN_FPRS_URL:-https://gitlab.com/bitcoin-cash-node/bitcoin-cash-node/-/raw/master/contrib/gitian-signing/keys.txt}"
+MIN_GOOD_SIGS=2
+
+# ── Output ───────────────────────────────────────────────────────────────────
+if [[ -t 1 && "${NO_COLOR:-}" == "" && " $* " != *" --no-color "* ]]; then
+  B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' D=$'\e[2m' N=$'\e[0m'
+else
+  B="" G="" Y="" R="" D="" N=""
+fi
+step() { printf '%s==>%s %s\n' "$B" "$N" "$*"; }
+info() { printf '    %s\n' "$*"; }
+ok()   { printf '  %s✔%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '  %s!%s %s\n' "$Y" "$N" "$*"; }
+bad()  { printf '  %s✘%s %s\n' "$R" "$N" "$*"; }
+die()  { printf '%s%s: %s%s\n' "$R" "$PROG" "$*" "$N" >&2; exit 1; }
+
+# Name the line if anything stops the script.
+on_err() {
+  local code=$? line=${BASH_LINENO[0]:-?} cmd=${BASH_COMMAND:-?}
+  printf '%s%s: stopped at line %s (exit %s): %s%s\n' "$R" "$PROG" "$line" "$code" "$cmd" "$N" >&2
+  exit "$code"
+}
+trap on_err ERR
+
+# Temporary folders made here go when the script ends, however it ends.
+TMPS=()
+cleanup() {
+  local d
+  for d in "${TMPS[@]:-}"; do if [[ -n "$d" && -d "$d" ]]; then rm -rf -- "$d"; fi; done
+  return 0
+}
+trap cleanup EXIT
+# mktmp VAR: a new temporary folder in VAR, removed when the script ends.
+# Not called as a command substitution: a subshell's list of folders to
+# remove would be lost with it.
+mktmp() { local d; d=$(mktemp -d "${TMPDIR:-/tmp}/mujinactl.XXXXXX"); TMPS+=("$d"); printf -v "$1" '%s' "$d"; }
+
+need_root() { [[ $EUID -eq 0 ]] || die "run this with sudo: sudo $PROG $*"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# First line of a command's output, reading all of it (no early-exit readers
+# under pipefail).
+first_line() { sed -n 1p; }
+
+ask() { # ask "question" default -> REPLY
+  local q=$1 def=${2:-}
+  if [[ "${ASSUME_YES:-0}" == 1 || ! -t 0 ]]; then REPLY=$def; return; fi
+  read -r -p "$q ${def:+[$def] }" REPLY || REPLY=""
+  REPLY=${REPLY:-$def}
+}
+yes_no() { # yes_no "question" y|n
+  ask "$1 (y/n)" "$2"
+  [[ "$REPLY" =~ ^[Yy] ]]
+}
+
+fetch() { # fetch URL FILE
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 20 -A "$UA" -o "$2" "$1"
+}
+
+env_get() { # env_get KEY -> value from the env file
+  [[ -f "$ENV_FILE" ]] || return 0
+  python3 -I - "$ENV_FILE" "$1" <<'PY'
+import re, sys
+val = ""
+for line in open(sys.argv[1]):
+    m = re.match(r"\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", line)
+    if m and m.group(1) == sys.argv[2] and not line.lstrip().startswith("#"):
+        val = m.group(2).strip('"')
+print(val)
+PY
+}
+
+env_set() { # env_set KEY VALUE (keeps the file's other lines, owner and mode)
+  python3 -I - "$ENV_FILE" "$1" "$2" <<'PY'
+import os, re, sys
+path, key, val = sys.argv[1:4]
+lines = open(path).read().splitlines() if os.path.exists(path) else []
+out, done = [], False
+for line in lines:
+    if re.match(rf"\s*#?\s*{re.escape(key)}\s*=", line):
+        if not done:
+            out.append(f"{key}={val}" if val != "" else f"#{key}=")
+            done = True
+        continue
+    out.append(line)
+if not done and val != "":
+    out.append(f"{key}={val}")
+st = os.stat(path) if os.path.exists(path) else None
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    f.write("\n".join(out) + "\n")
+if st:
+    os.chown(tmp, st.st_uid, st.st_gid)
+    os.chmod(tmp, st.st_mode & 0o7777)
+os.replace(tmp, path)
+PY
+}
+
+port_busy() { # port_busy PORT -> 0 if something listens on it (or a node conf claims it)
+  local p=$1
+  [[ -n "$(ss -Htln "sport = :$p" 2>/dev/null || true)" ]] && return 0
+  local f
+  for f in /var/lib/bitcoind/bitcoin.conf /var/lib/bchn/bitcoin.conf; do
+    [[ -f "$f" ]] && grep -Eq "^\s*(rpc)?port\s*=\s*$p\s*$" "$f" && return 0
+  done
+  return 1
+}
+free_port() { # free_port CANDIDATE... -> first free one
+  local p
+  for p in "$@"; do port_busy "$p" || { printf '%s' "$p"; return 0; }; done
+  for p in $(seq 20000 20100); do port_busy "$p" || { printf '%s' "$p"; return 0; }; done
+  return 1
+}
+
+lan_ip() { ip -4 route get 192.0.2.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | first_line || true; }
+
+arch_triplet() {
+  case "$(uname -m)" in
+    x86_64) echo x86_64-linux-gnu ;;
+    aarch64|arm64) echo aarch64-linux-gnu ;;
+    *) die "unsupported CPU $(uname -m) (x86_64 or aarch64)" ;;
+  esac
+}
+
+check_os() {
+  [[ -r /etc/os-release ]] || die "can't tell which Linux this is (/etc/os-release)"
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  if [[ "${ID:-}" == ubuntu && "${VERSION_ID:-}" == 24.04 ]]; then return 0; fi
+  if [[ "${ALLOW_OTHER_OS:-0}" == 1 ]]; then
+    warn "${PRETTY_NAME:-this system} is not tested (Ubuntu 24.04 is); going on because of --allow-other-os"
+    return 0
+  fi
+  die "this installer is tested on Ubuntu 24.04 only; this is ${PRETTY_NAME:-unknown}. Debian 12/13 should work: run again with --allow-other-os at your own risk"
+}
+
+# ── Rust ─────────────────────────────────────────────────────────────────────
+ensure_rust() {
+  export RUSTUP_HOME=$RUST_HOME CARGO_HOME=$RUST_HOME PATH=$RUST_HOME/bin:$PATH
+  if [[ -x $RUST_HOME/bin/cargo ]]; then
+    step "Rust: updating the toolchain in $RUST_HOME"
+    "$RUST_HOME/bin/rustup" update stable --no-self-update >/dev/null 2>&1 || warn "could not update Rust (offline?); building with the toolchain already there"
+    return
+  fi
+  step "Rust: installing a private toolchain in $RUST_HOME (not on anyone's PATH)"
+  local t tmp
+  case "$(uname -m)" in x86_64) t=x86_64-unknown-linux-gnu ;; aarch64|arm64) t=aarch64-unknown-linux-gnu ;; esac
+  mktmp tmp
+  fetch "https://static.rust-lang.org/rustup/dist/$t/rustup-init" "$tmp/rustup-init"
+  fetch "https://static.rust-lang.org/rustup/dist/$t/rustup-init.sha256" "$tmp/rustup-init.sha256"
+  local want got
+  want=$(awk '{print $1}' "$tmp/rustup-init.sha256")
+  got=$(sha256sum "$tmp/rustup-init" | awk '{print $1}')
+  [[ -n "$want" && "$want" == "$got" ]] || die "rustup-init failed its SHA-256 check (got $got, want $want)"
+  ok "rustup-init SHA-256 matches"
+  chmod +x "$tmp/rustup-init"
+  mkdir -p "$RUST_HOME"
+  "$tmp/rustup-init" -y --no-modify-path --profile minimal --default-toolchain stable >/dev/null
+}
+
+# ── Build and install a release ──────────────────────────────────────────────
+build_release() { # build_release SRC -> sets REL (the release folder)
+  local src=$1 commit ver
+  commit=$(git -C "$src" rev-parse --short=10 HEAD)
+  ver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$src/mujina-miner/Cargo.toml" | first_line)
+  REL=$OPT/releases/$ver-$commit
+  export CARGO_TARGET_DIR=$OPT/target
+  step "Building Mujina $ver ($commit) from source; this takes 10-30 minutes"
+  ( cd "$src" && cargo build --release --locked -p mujina-miner )
+  if [[ "${RUN_TESTS:-0}" == 1 ]]; then
+    step "Running the tests"
+    ( cd "$src" && cargo test --release --locked -p mujina-miner --lib )
+  fi
+  rm -rf "$REL.new"
+  mkdir -p "$REL.new/bin"
+  install -m 0755 "$CARGO_TARGET_DIR/release/mujina-minerd" "$CARGO_TARGET_DIR/release/mujina-cli" "$REL.new/bin/"
+  cp -a "$src/firmware" "$REL.new/firmware"
+  mkdir -p "$REL.new/deploy"
+  cp -a "$src/deploy/." "$REL.new/deploy/"
+  printf '%s %s %s\n' "$ver" "$commit" "$(git -C "$src" log -1 --format=%cs)" > "$REL.new/VERSION"
+  rm -rf "$REL"
+  mv "$REL.new" "$REL"
+  ok "built $REL"
+}
+
+switch_to() { # switch_to RELEASE_DIR
+  ln -sfn "$1" "$OPT/current.new"
+  mv -T "$OPT/current.new" "$OPT/current"
+}
+
+install_support_files() {
+  local src=$OPT/current/deploy
+  install -d -m 0755 /usr/local/libexec/mujina
+  install -m 0755 -o root -g root "$src/helper/mujina-node-helper" "$HELPER"
+  local tmp; mktmp tmp
+  cp "$src/sudoers/mujina" "$tmp/sudoers"
+  visudo -cqf "$tmp/sudoers" || die "the sudoers rule did not pass visudo; not installed"
+  install -m 0440 -o root -g root "$tmp/sudoers" "$SUDOERS"
+  install -D -m 0644 "$src/udev/60-mujina-boards.rules" "$UDEV_RULE"
+  udevadm control --reload-rules
+  udevadm trigger --subsystem-match=usb --subsystem-match=tty || true
+  install -D -m 0644 "$src/systemd/mujina.service" /etc/systemd/system/mujina.service
+  install -m 0644 "$src/systemd/mujina-watchdog.service" /etc/systemd/system/mujina-watchdog.service
+  install -m 0644 "$src/systemd/mujina-watchdog.timer" /etc/systemd/system/mujina-watchdog.timer
+  ln -sfn "$OPT/current/deploy/mujinactl" /usr/local/bin/mujinactl
+  systemctl daemon-reload
+}
+
+ensure_user() {
+  if ! id "$MJ_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --home-dir "$STATE" --no-create-home --shell /usr/sbin/nologin "$MJ_USER"
+    ok "made the system user $MJ_USER"
+  fi
+  usermod -aG dialout,systemd-journal "$MJ_USER"
+  install -d -m 0750 -o "$MJ_USER" -g "$MJ_USER" "$STATE"
+  install -d -m 0750 -o "$MJ_USER" -g "$MJ_USER" "$ETC"
+}
+
+write_env() { # first install only
+  if [[ -f $ENV_FILE ]]; then ok "keeping your $ENV_FILE"; return; fi
+  local ui api
+  ui=$(free_port "${UI_PORT:-8088}" 8090 8091 8092)
+  api=$(free_port 7785 7786 7787)
+  install -m 0600 -o "$MJ_USER" -g "$MJ_USER" "$OPT/current/deploy/systemd/mujina.env.example" "$ENV_FILE"
+  env_set MUJINA_UI_LISTEN "0.0.0.0:$ui"
+  env_set MUJINA_API_LISTEN "127.0.0.1:$api"
+  ok "wrote $ENV_FILE (web page on port $ui)"
+}
+
+# ── HTTPS ────────────────────────────────────────────────────────────────────
+make_cert() {
+  local host ip san
+  host=$(hostname)
+  ip=$(lan_ip)
+  san="DNS:$host,DNS:$host.local,DNS:localhost,IP:127.0.0.1${ip:+,IP:$ip}"
+  install -d -m 0750 -o root -g "$MJ_USER" "$ETC/tls"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+    -subj "/CN=$host" -addext "subjectAltName=$san" \
+    -keyout "$ETC/tls/key.pem" -out "$ETC/tls/cert.pem" 2>/dev/null
+  chown root:"$MJ_USER" "$ETC/tls/key.pem" "$ETC/tls/cert.pem"
+  chmod 0640 "$ETC/tls/key.pem" "$ETC/tls/cert.pem"
+  env_set MUJINA_UI_TLS_CERT "$ETC/tls/cert.pem"
+  env_set MUJINA_UI_TLS_KEY "$ETC/tls/key.pem"
+  ok "HTTPS certificate for $san"
+  info "fingerprint (compare it with what your browser shows the first time):"
+  info "$(openssl x509 -in "$ETC/tls/cert.pem" -noout -fingerprint -sha256 | sed 's/.*=//')"
+}
+
+cmd_https() {
+  need_root https
+  case "${1:-}" in
+    on) [[ -f $ETC/tls/cert.pem ]] && { env_set MUJINA_UI_TLS_CERT "$ETC/tls/cert.pem"; env_set MUJINA_UI_TLS_KEY "$ETC/tls/key.pem"; ok "using the existing certificate"; } || make_cert ;;
+    off) env_set MUJINA_UI_TLS_CERT ""; env_set MUJINA_UI_TLS_KEY ""; ok "HTTPS off (plain HTTP)";;
+    *) die "usage: mujinactl https on|off" ;;
+  esac
+  systemctl restart mujina
+  ok "Mujina restarted; the page is at $(page_url)"
+}
+
+page_url() {
+  local listen scheme host port
+  listen=$(env_get MUJINA_UI_LISTEN); port=${listen##*:}
+  scheme=http; [[ -n "$(env_get MUJINA_UI_TLS_CERT)" ]] && scheme=https
+  host=$(lan_ip); host=${host:-$(hostname)}
+  printf '%s://%s:%s/' "$scheme" "$host" "${port:-8088}"
+}
+
+# ── Setup code and password ──────────────────────────────────────────────────
+has_password() { # needs to read the 0600 file: root or Mujina's user
+  [[ -r $STATE/console-auth.json ]] || return 1
+  python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("password") else 1)' "$STATE/console-auth.json" 2>/dev/null
+}
+
+cmd_setup_code() {
+  need_root setup-code
+  local f=$STATE/setup-code i
+  for i in $(seq 30); do [[ -s $f ]] && break; sleep 1; done
+  if [[ -s $f ]]; then
+    printf '%s\n' "$(cat "$f")"
+  elif has_password; then
+    die "the admin password is already set (forgot it? sudo mujinactl reset-password)"
+  else
+    die "no setup code yet: is Mujina running? (systemctl status mujina)"
+  fi
+}
+
+cmd_reset_password() {
+  need_root reset-password
+  local f=$STATE/console-auth.json
+  if [[ -f $f ]]; then
+    python3 -I - "$f" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d.pop("password", None)
+tmp = p + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(d, f, indent=2)
+st = os.stat(p)
+os.chown(tmp, st.st_uid, st.st_gid)
+os.chmod(tmp, 0o600)
+os.replace(tmp, p)
+PY
+  fi
+  rm -f "$STATE/setup-code"
+  systemctl restart mujina
+  ok "admin password forgotten; API tokens kept. New setup code:"
+  cmd_setup_code
+  info "Open $(page_url) and enter it."
+}
+
+# ── Install ──────────────────────────────────────────────────────────────────
+cmd_install() {
+  need_root install
+  local src_repo nodes="ask" https="ask"
+  src_repo=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --yes|-y) ASSUME_YES=1 ;;
+      --nodes=*) nodes=${1#*=} ;;
+      --prune=*) PRUNE=${1#*=} ;;
+      --https) https=on ;;
+      --no-https) https=off ;;
+      --ui-port=*) UI_PORT=${1#*=} ;;
+      --test) RUN_TESTS=1 ;;
+      --allow-other-os) ALLOW_OTHER_OS=1 ;;
+      --no-color) ;;
+      *) die "unknown option $1 (see deploy/install.sh --help)" ;;
+    esac
+    shift
+  done
+  [[ -f $src_repo/mujina-miner/Cargo.toml ]] || die "run this from a clone of the repository (deploy/install.sh)"
+  check_os
+  arch_triplet >/dev/null
+  local free_gb; free_gb=$(df -BG --output=avail /opt | sed -n 2p | tr -dc 0-9)
+  [[ ${free_gb:-0} -ge 6 ]] || die "/opt has ${free_gb:-0} GB free; building needs about 6 GB"
+
+  step "Packages"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq build-essential pkg-config libudev-dev libssl-dev capnproto libcapnp-dev \
+    git curl ca-certificates gnupg python3 openssl sudo iproute2 >/dev/null
+  ok "build tools, capnproto, libudev, OpenSSL"
+
+  ensure_rust
+  ensure_user
+
+  step "Source"
+  install -d -m 0755 "$OPT" "$OPT/releases"
+  if [[ -d $OPT/src/.git ]]; then
+    ok "keeping $OPT/src (mujinactl update moves it on)"
+  else
+    # The clone belongs to whoever made it, and git won't read another
+    # user's repository as root: read it as its owner.
+    local owner home origin branch commit tmp
+    owner=$(stat -c %U "$src_repo/.git")
+    home=$(getent passwd "$owner" | cut -d: -f6 || true)
+    sgit() { if [[ $owner == root ]]; then git "$@"; else runuser -u "$owner" -- env HOME="${home:-/}" git "$@"; fi; }
+    origin=$(sgit -C "$src_repo" remote get-url origin 2>/dev/null || true)
+    branch=$(sgit -C "$src_repo" rev-parse --abbrev-ref HEAD)
+    commit=$(sgit -C "$src_repo" rev-parse HEAD)
+    [[ $branch == HEAD ]] && branch=main
+    # Updates run as root, which has no SSH key for GitHub: fetch over HTTPS.
+    if [[ $origin =~ ^git@github\.com:(.*)$ ]]; then origin="https://github.com/${BASH_REMATCH[1]}"; fi
+    mktmp tmp; chown "$owner" "$tmp"
+    sgit clone -q --no-checkout "$src_repo" "$tmp/src"
+    chown -R root:root "$tmp/src"
+    mv -T "$tmp/src" "$OPT/src"
+    git -C "$OPT/src" checkout -q --detach "$commit"
+    if [[ -n "$origin" ]]; then git -C "$OPT/src" remote set-url origin "$origin"; fi
+    git -C "$OPT/src" config mujina.branch "$branch"
+    ok "copied this clone to $OPT/src (updates: ${origin:-this clone}, branch $branch)"
+  fi
+  build_release "$OPT/src"
+  switch_to "$REL"
+
+  step "Services, udev rule, node helper"
+  install_support_files
+  write_env
+  ok "udev: boards in group dialout, USB autosuspend off for them, ModemManager leaves them alone"
+  ok "node helper $HELPER (sudo, one rule: $SUDOERS)"
+
+  if [[ $https == ask ]]; then
+    if yes_no "Serve the web page over HTTPS (self-signed certificate; the browser warns once)?" y; then https=on; else https=off; fi
+  fi
+  if [[ $https == on && -z "$(env_get MUJINA_UI_TLS_CERT)" ]]; then make_cert; fi
+
+  # Nodes: use what's here, else offer to install them.
+  step "Nodes"
+  local found
+  found=$(python3 -I "$HELPER" scan | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(" ".join(sorted({n["type"] for n in d["nodes"] if n["type"]!="unknown" and (n.get("running") or n.get("unit"))})))' || true)
+  if [[ -n "$found" ]]; then
+    ok "found on this machine: $found (link it in the web page: Settings → Mining source)"
+    [[ $nodes == ask ]] && nodes=none
+  fi
+  if [[ $nodes == ask ]]; then
+    info "No Bitcoin node runs here. Mujina can mine to a pool without one, or to your own node."
+    ask "Install a node? btc = Bitcoin Core, bch = Bitcoin Cash Node, both, or none" none
+    nodes=$REPLY
+  fi
+  case "$nodes" in
+    none|"") env_set MUJINA_DEFAULT_LANE pool; ok "no node: the web page leads with a pool" ;;
+    btc) install_nodes btc ;;
+    bch) install_nodes bch ;;
+    both|btc,bch|bch,btc) install_nodes btc bch ;;
+    *) die "--nodes takes btc, bch, both or none" ;;
+  esac
+
+  step "Starting"
+  systemctl enable --now mujina.service mujina-watchdog.timer >/dev/null 2>&1
+  local i
+  for i in $(seq 60); do [[ -s $STATE/setup-code ]] && break; sleep 1; done
+  if [[ -s $STATE/setup-code ]]; then
+    ok "Mujina is running"
+    printf '\n%s  Open %s%s\n' "$B" "$(page_url)" "$N"
+    printf '%s  Setup code: %s%s   (again: sudo mujinactl setup-code)\n\n' "$B" "$(cat "$STATE/setup-code")" "$N"
+    info "Then: set the admin password, and in Settings → Mining source pick a node the finder"
+    info "found (Mine to it?) or enter a pool. Plug the boards in at any time."
+  else
+    warn "Mujina did not start within a minute: journalctl -u mujina -n 50"
+  fi
+}
+
+# ── Nodes ────────────────────────────────────────────────────────────────────
+pruned_note() { if [[ ${PRUNE_MB:-0} -gt 0 ]]; then printf ', pruned to %s MB' "$PRUNE_MB"; fi; }
+
+ask_prune() { # ask_prune NAME FULL_GB -> PRUNE_MB (0 = full)
+  local name=$1 full_gb=$2 free_gb
+  free_gb=$(df -BG --output=avail /var/lib | sed -n 2p | tr -dc 0-9)
+  if [[ -n "${PRUNE:-}" ]]; then
+    [[ $PRUNE == full ]] && PRUNE_MB=0 || PRUNE_MB=$PRUNE
+  else
+    local def=10000
+    [[ ${free_gb:-0} -gt $((full_gb + 100)) ]] && def=full
+    info "$name: the full chain needs about $full_gb GB; /var/lib has ${free_gb:-?} GB free."
+    info "Pruned keeps only recent blocks (fine for mining; no txindex)."
+    ask "Keep the full chain (full) or prune to how many MB (550 or more)?" "$def"
+    [[ $REPLY == full ]] && PRUNE_MB=0 || PRUNE_MB=$REPLY
+  fi
+  [[ $PRUNE_MB =~ ^[0-9]+$ ]] || die "prune must be full or a number of MB"
+  [[ $PRUNE_MB -eq 0 || $PRUNE_MB -ge 550 ]] || die "prune needs at least 550 MB"
+}
+
+# Bitcoin Core: newest final release (a bitcoin-core-X/ folder is final once
+# SHA256SUMS sits at its top level; before that it only holds test.rcN/).
+# SHA256SUMS must carry >= MIN_GOOD_SIGS good signatures from the guix
+# builders' keys, and the tarball must match it. Sets CORE_VER and CORE_DIR.
+fetch_core() {
+  local tmp arch v all
+  mktmp tmp; arch=$(arch_triplet)
+  fetch "$CORE_DIST_URL/" "$tmp/index.html" || die "could not read $CORE_DIST_URL/ (offline?)"
+  all=$(grep -oE 'bitcoin-core-[0-9]+\.[0-9]+(\.[0-9]+)?/' "$tmp/index.html" | sed -E 's#bitcoin-core-##; s#/##' | sort -Vu | tac || true)
+  CORE_VER=""
+  for v in $(sed -n 1,4p <<< "$all"); do
+    fetch "$CORE_DIST_URL/bitcoin-core-$v/" "$tmp/page.html" 2>/dev/null || continue
+    if grep -qE 'href="(\./)?SHA256SUMS"' "$tmp/page.html"; then CORE_VER=$v; break; fi
+  done
+  [[ -n "$CORE_VER" ]] || die "no final Bitcoin Core release found on $CORE_DIST_URL/"
+  v=$CORE_VER
+  step "Bitcoin Core $v: download and verify"
+  local base="$CORE_DIST_URL/bitcoin-core-$v" tar="bitcoin-$v-$arch.tar.gz" f
+  for f in "$tar" SHA256SUMS SHA256SUMS.asc; do
+    fetch "$base/$f" "$tmp/$f" || die "could not download $base/$f. Nothing was installed."
+  done
+  ( cd "$tmp" && sha256sum --ignore-missing --check --status SHA256SUMS ) || die "$tar does not match SHA256SUMS. Not installing."
+  grep -q " $tar\$" "$tmp/SHA256SUMS" || die "$tar is not listed in SHA256SUMS. Not installing."
+  ok "$tar matches SHA256SUMS"
+  local gnupg="$tmp/gnupg" k good
+  install -d -m 0700 "$gnupg"
+  for k in "${CORE_BUILDER_KEYS[@]}"; do
+    if fetch "$GUIX_KEYS_URL/$k.gpg" "$tmp/$k.gpg" 2>/dev/null; then
+      GNUPGHOME=$gnupg gpg --batch --quiet --import "$tmp/$k.gpg" 2>/dev/null || warn "could not import builder key $k"
+    else warn "could not fetch builder key $k"; fi
+  done
+  good=$(GNUPGHOME=$gnupg gpg --batch --status-fd 1 --verify "$tmp/SHA256SUMS.asc" "$tmp/SHA256SUMS" 2>/dev/null | grep -c '^\[GNUPG:\] VALIDSIG' || true)
+  [[ ${good:-0} -ge $MIN_GOOD_SIGS ]] || die "SHA256SUMS has ${good:-0} good builder signature(s); need $MIN_GOOD_SIGS. Not installing."
+  ok "SHA256SUMS signed by $good builders"
+  tar -C "$tmp" -xzf "$tmp/$tar"
+  CORE_DIR="$tmp/bitcoin-$v"
+  [[ -x $CORE_DIR/bin/bitcoin-cli ]] || die "unexpected Bitcoin Core tarball layout (no bin/bitcoin-cli)"
+}
+
+# Bitcoin Cash Node: newest release. Each release signer publishes a
+# clear-signed SHA256SUMS in the announcements repo; count distinct signers
+# whose key is in the project's key list and whose signed list has this
+# tarball's hash. Sets BCHN_VER and BCHN_DIR.
+fetch_bchn() {
+  local tmp arch v tag
+  mktmp tmp; arch=$(arch_triplet)
+  fetch "$BCHN_RELEASES_API" "$tmp/rel.json" || die "could not read the latest BCHN release (offline?)"
+  tag=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["tag_name"])' "$tmp/rel.json")
+  v=${tag#v}; BCHN_VER=$v
+  step "Bitcoin Cash Node $v: download and verify"
+  local tb="bitcoin-cash-node-$v-$arch.tar.gz"
+  fetch "$BCHN_DL_URL/v$v/$tb" "$tmp/$tb" || die "could not download $tb. Nothing was installed."
+  local sum; sum=$(sha256sum "$tmp/$tb" | cut -d' ' -f1)
+  fetch "$BCHN_SIGS_API?path=release-sigs/$v&per_page=100" "$tmp/sigs.json" || die "could not list BCHN's signed checksums for v$v"
+  local names n
+  names=$(python3 -I -c 'import json,sys
+v=sys.argv[2]
+try: d=json.load(open(sys.argv[1]))
+except ValueError: d=[]
+print("\n".join(x["name"] for x in d if isinstance(x,dict) and x.get("name","").startswith("SHA256SUMS."+v+".asc")))' "$tmp/sigs.json" "$v")
+  [[ -n "$names" ]] || die "no signed checksums are published for BCHN v$v yet. Nothing was installed."
+  install -d -m 0700 "$tmp/gnupg" "$tmp/sigs"
+  while read -r n; do
+    [[ -n "$n" ]] && { fetch "$BCHN_SIGS_RAW/$v/$n" "$tmp/sigs/$n" 2>/dev/null || warn "could not fetch $n"; }
+  done <<< "$names"
+  fetch "$BCHN_KEYS_URL" "$tmp/pubkeys.txt" && GNUPGHOME=$tmp/gnupg gpg --batch --quiet --import "$tmp/pubkeys.txt" 2>/dev/null || true
+  fetch "$BCHN_FPRS_URL" "$tmp/keys.txt" || die "could not fetch BCHN's signing key list. Nothing was installed."
+  local f st fpr seen=" " good=0
+  for f in "$tmp"/sigs/*; do
+    [[ -f $f ]] || continue
+    st=$(GNUPGHOME=$tmp/gnupg gpg --batch --yes --status-fd 1 --output "$f.txt" --decrypt "$f" 2>/dev/null || true)
+    fpr=$(awk '$2 == "VALIDSIG" {print $NF; exit}' <<< "$st")
+    [[ -n "$fpr" ]] || { warn "$(basename "$f"): no good signature"; continue; }
+    grep -qi "^${fpr}[[:space:]]" "$tmp/keys.txt" || { warn "$(basename "$f"): key $fpr is not in BCHN's key list"; continue; }
+    awk -v s="$sum" -v t="$tb" '$1 == s && ($2 == t || $2 == "*" t) {f = 1} END {exit !f}' "$f.txt" || { warn "$(basename "$f"): its checksums don't match this tarball"; continue; }
+    [[ "$seen" == *" $fpr "* ]] && continue
+    seen+="$fpr "; good=$((good + 1))
+  done
+  [[ $good -ge $MIN_GOOD_SIGS ]] || die "only $good BCHN release signer(s) vouch for $tb; need $MIN_GOOD_SIGS. Not installing."
+  ok "$tb matches checksums signed by $good release signers"
+  tar -C "$tmp" -xzf "$tmp/$tb"
+  BCHN_DIR="$tmp/bitcoin-cash-node-$v"
+  [[ -x $BCHN_DIR/bin/bitcoind && -x $BCHN_DIR/bin/bitcoin-cli ]] || die "unexpected BCHN tarball layout"
+  local vline; vline=$(HOME=$tmp "$BCHN_DIR/bin/bitcoind" -version -datadir="$tmp" 2>/dev/null | sed -n 1p || true)
+  [[ $vline == *"Bitcoin Cash Node"* ]] || die "the BCHN tarball's bitcoind is not Bitcoin Cash Node"
+}
+
+node_unit() { # node_unit NAME USER EXEC DATADIR GROUP_FILES...
+  local name=$1 user=$2 exec=$3 dir=$4; shift 4
+  local post="" f
+  for f in "$@"; do
+    # Core and BCHN make their cookie and IPC socket owner-only (umask 0077);
+    # let the node's group (Mujina's user) use them, after each start.
+    post+="ExecStartPost=+/bin/sh -c '( for i in \$\$(seq 1800); do if [ -e $f ]; then chgrp $user $f; chmod g+rw $f; exit 0; fi; sleep 1; done ) &'"$'\n'
+  done
+  cat > "/etc/systemd/system/$name.service" <<EOF
+# Installed by mujinactl. Settings: $dir/bitcoin.conf
+[Unit]
+Description=$name (installed by Mujina)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$user
+Group=$user
+ExecStart=$exec -datadir=$dir -conf=$dir/bitcoin.conf
+${post}Restart=on-failure
+TimeoutStartSec=infinity
+TimeoutStopSec=600
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+NoNewPrivileges=true
+PrivateDevices=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+install_nodes() { # install_nodes btc|bch...
+  local n
+  for n in "$@"; do
+    case $n in
+      btc)
+        if systemctl cat bitcoind.service >/dev/null 2>&1; then warn "bitcoind.service exists already; leaving it"; continue; fi
+        ask_prune "Bitcoin Core" 750
+        fetch_core
+        local prefix=$NODE_OPT_CORE/$CORE_VER exe
+        rm -rf "$prefix.new"; mkdir -p "$NODE_OPT_CORE"; cp -a "$CORE_DIR" "$prefix.new"; chown -R root:root "$prefix.new"; mv -T "$prefix.new" "$prefix"
+        exe=$prefix/libexec/bitcoin-node; [[ -x $exe ]] || exe=$prefix/bin/bitcoin-node
+        [[ -x $exe ]] || exe=$prefix/bin/bitcoind
+        id bitcoin >/dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/bitcoind --no-create-home --shell /usr/sbin/nologin bitcoin
+        install -d -m 0750 -o bitcoin -g bitcoin /var/lib/bitcoind
+        local p2p rpc; p2p=$(free_port 8333 8433 8533); rpc=$(free_port 8332 8432 8532)
+        if [[ ! -f /var/lib/bitcoind/bitcoin.conf ]]; then
+          {
+            echo "# Written by mujinactl install-nodes; Bitcoin Core's defaults otherwise."
+            echo "server=1"
+            echo "rpcbind=127.0.0.1"
+            echo "rpcallowip=127.0.0.1"
+            echo "rpcport=$rpc"
+            echo "port=$p2p"
+            if [[ $exe == *bitcoin-node ]]; then echo "ipcbind=unix"; fi
+            echo "rpccookieperms=group"
+            echo "# This node is for mining: Mujina never uses a wallet."
+            echo "disablewallet=1"
+            if [[ $PRUNE_MB -gt 0 ]]; then echo "prune=$PRUNE_MB"; fi
+          } > /var/lib/bitcoind/bitcoin.conf
+          chown bitcoin:bitcoin /var/lib/bitcoind/bitcoin.conf; chmod 0640 /var/lib/bitcoind/bitcoin.conf
+        fi
+        node_unit bitcoind bitcoin "$exe" /var/lib/bitcoind /var/lib/bitcoind/.cookie /var/lib/bitcoind/node.sock
+        ln -sfn "$prefix/bin/bitcoin-cli" /usr/local/bin/bitcoin-cli
+        usermod -aG bitcoin "$MJ_USER"
+        systemctl daemon-reload; systemctl enable --now bitcoind.service >/dev/null 2>&1
+        ok "Bitcoin Core $CORE_VER: /var/lib/bitcoind, RPC 127.0.0.1:$rpc, P2P $p2p$(pruned_note)"
+        info "It syncs now (days for the full chain). Mujina starts mining to it once synced."
+        ;;
+      bch)
+        if systemctl cat bchn.service >/dev/null 2>&1; then warn "bchn.service exists already; leaving it"; continue; fi
+        ask_prune "Bitcoin Cash Node" 250
+        fetch_bchn
+        local bprefix=$NODE_OPT_BCHN/$BCHN_VER
+        rm -rf "$bprefix.new"; mkdir -p "$NODE_OPT_BCHN"; cp -a "$BCHN_DIR" "$bprefix.new"; chown -R root:root "$bprefix.new"; mv -T "$bprefix.new" "$bprefix"
+        id bchn >/dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/bchn --no-create-home --shell /usr/sbin/nologin bchn
+        install -d -m 0750 -o bchn -g bchn /var/lib/bchn
+        local bp2p brpc; bp2p=$(free_port 8333 8433 8533); brpc=$(free_port 8332 8432 8532)
+        if [[ ! -f /var/lib/bchn/bitcoin.conf ]]; then
+          {
+            echo "# Written by mujinactl install-nodes; Bitcoin Cash Node's defaults otherwise."
+            echo "server=1"
+            echo "rpcbind=127.0.0.1"
+            echo "rpcallowip=127.0.0.1"
+            echo "rpcport=$brpc"
+            echo "port=$bp2p"
+            echo "disablewallet=1"
+            if [[ $PRUNE_MB -gt 0 ]]; then echo "prune=$PRUNE_MB"; fi
+          } > /var/lib/bchn/bitcoin.conf
+          chown bchn:bchn /var/lib/bchn/bitcoin.conf; chmod 0640 /var/lib/bchn/bitcoin.conf
+        fi
+        node_unit bchn bchn "$bprefix/bin/bitcoind" /var/lib/bchn /var/lib/bchn/.cookie
+        ln -sfn "$bprefix/bin/bitcoin-cli" /usr/local/bin/bch-cli
+        usermod -aG bchn "$MJ_USER"
+        systemctl daemon-reload; systemctl enable --now bchn.service >/dev/null 2>&1
+        ok "Bitcoin Cash Node $BCHN_VER: /var/lib/bchn, RPC 127.0.0.1:$brpc, P2P $bp2p$(pruned_note)"
+        ;;
+      *) die "install-nodes takes --btc and/or --bch" ;;
+    esac
+  done
+  info "Link the node in the web page: Settings → Mining source → Mine to it?"
+  # Mujina's user joined the nodes' groups: that applies when it starts again.
+  systemctl is-active --quiet mujina && systemctl restart mujina || true
+}
+
+cmd_install_nodes() {
+  need_root install-nodes
+  local want=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --btc) want+=(btc) ;; --bch) want+=(bch) ;; --prune=*) PRUNE=${1#*=} ;; --yes|-y) ASSUME_YES=1 ;;
+      *) die "usage: mujinactl install-nodes [--btc] [--bch] [--prune=MB|full] [--yes]" ;;
+    esac
+    shift
+  done
+  [[ ${#want[@]} -gt 0 ]] || { ask "Which node? btc, bch or both" btc; case $REPLY in both) want=(btc bch);; *) want=("$REPLY");; esac; }
+  install_nodes "${want[@]}"
+}
+
+# Newer releases for nodes this tool installed (units it wrote).
+cmd_update_nodes() {
+  need_root update-nodes
+  local unit cur
+  if grep -qs 'installed by Mujina' /etc/systemd/system/bitcoind.service; then
+    cur=$(sed -n 's#.*/opt/bitcoin-core/\([^/]*\)/.*#\1#p' /etc/systemd/system/bitcoind.service | first_line)
+    fetch_core
+    if [[ "$CORE_VER" == "$cur" ]]; then ok "Bitcoin Core $cur is the newest"; else
+      local prefix=$NODE_OPT_CORE/$CORE_VER exe
+      cp -a "$CORE_DIR" "$prefix.new"; chown -R root:root "$prefix.new"; rm -rf "$prefix"; mv -T "$prefix.new" "$prefix"
+      exe=$prefix/libexec/bitcoin-node; [[ -x $exe ]] || exe=$prefix/bin/bitcoin-node; [[ -x $exe ]] || exe=$prefix/bin/bitcoind
+      cp /etc/systemd/system/bitcoind.service "/etc/systemd/system/bitcoind.service.bak"
+      sed -i "s#^ExecStart=[^ ]*#ExecStart=$exe#" /etc/systemd/system/bitcoind.service
+      systemctl daemon-reload; systemctl restart bitcoind
+      if wait_unit bitcoind 600; then ok "Bitcoin Core $cur → $CORE_VER"; ln -sfn "$prefix/bin/bitcoin-cli" /usr/local/bin/bitcoin-cli
+      else
+        bad "Bitcoin Core $CORE_VER did not come up; back to $cur"
+        mv /etc/systemd/system/bitcoind.service.bak /etc/systemd/system/bitcoind.service
+        systemctl daemon-reload; systemctl restart bitcoind
+      fi
+    fi
+  fi
+  if grep -qs 'installed by Mujina' /etc/systemd/system/bchn.service; then
+    cur=$(sed -n 's#.*/opt/bchn/\([^/]*\)/.*#\1#p' /etc/systemd/system/bchn.service | first_line)
+    fetch_bchn
+    if [[ "$BCHN_VER" == "$cur" ]]; then ok "Bitcoin Cash Node $cur is the newest"; else
+      local bprefix=$NODE_OPT_BCHN/$BCHN_VER
+      cp -a "$BCHN_DIR" "$bprefix.new"; chown -R root:root "$bprefix.new"; rm -rf "$bprefix"; mv -T "$bprefix.new" "$bprefix"
+      cp /etc/systemd/system/bchn.service /etc/systemd/system/bchn.service.bak
+      sed -i "s#^ExecStart=[^ ]*#ExecStart=$bprefix/bin/bitcoind#" /etc/systemd/system/bchn.service
+      systemctl daemon-reload; systemctl restart bchn
+      if wait_unit bchn 600; then ok "Bitcoin Cash Node $cur → $BCHN_VER"; ln -sfn "$bprefix/bin/bitcoin-cli" /usr/local/bin/bch-cli
+      else
+        bad "Bitcoin Cash Node $BCHN_VER did not come up; back to $cur"
+        mv /etc/systemd/system/bchn.service.bak /etc/systemd/system/bchn.service
+        systemctl daemon-reload; systemctl restart bchn
+      fi
+    fi
+  fi
+  for unit in bitcoind bchn; do
+    systemctl cat "$unit.service" >/dev/null 2>&1 && ! grep -qs 'installed by Mujina' "/etc/systemd/system/$unit.service" && info "$unit.service was not installed by mujinactl: update it the way you installed it"
+  done
+  return 0
+}
+
+wait_unit() { # wait_unit NAME SECONDS -> 0 once active and running for 20 s
+  local i state
+  for i in $(seq "$2"); do
+    state=$(systemctl is-active "$1" || true)
+    [[ $state == failed ]] && return 1
+    if [[ $state == active && $i -ge 20 ]]; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+# ── Update Mujina ────────────────────────────────────────────────────────────
+cmd_update() {
+  need_root update
+  local only_check=0
+  local a branch_arg=""
+  for a in "$@"; do
+    case $a in
+      --check) only_check=1 ;; --test) RUN_TESTS=1 ;; --branch=*) branch_arg=${a#*=} ;;
+      *) die "usage: mujinactl update [--check] [--test] [--branch=NAME]" ;;
+    esac
+  done
+  [[ -d $OPT/src/.git ]] || die "$OPT/src is missing: install first (deploy/install.sh)"
+  local branch head new
+  branch=${branch_arg:-$(git -C "$OPT/src" config mujina.branch || true)}
+  branch=${branch:-main}
+  git -C "$OPT/src" config mujina.branch "$branch"
+  step "Looking for new commits on origin/$branch"
+  git -C "$OPT/src" fetch -q origin
+  head=$(git -C "$OPT/src" rev-parse HEAD)
+  new=$(git -C "$OPT/src" rev-parse "origin/$branch") || die "origin has no branch $branch (mujinactl update --branch=NAME)"
+  if [[ $head == "$new" ]]; then ok "up to date ($(git -C "$OPT/src" log -1 --format='%h %cs %s'))"; return 0; fi
+  git -C "$OPT/src" log --oneline "$head..$new"
+  [[ $only_check == 1 ]] && return 0
+  local prev; prev=$(readlink -f "$OPT/current")
+  git -C "$OPT/src" checkout -q --detach "$new"
+  ensure_rust
+  if ! build_release "$OPT/src"; then
+    git -C "$OPT/src" checkout -q --detach "$head"
+    die "the build failed; still running $(basename "$prev")"
+  fi
+  switch_to "$REL"
+  install_support_files
+  systemctl restart mujina
+  step "Checking the new build"
+  if wait_mujina 90; then
+    ok "running $(cat "$OPT/current/VERSION")"
+    local keep; keep=$(ls -1dt "$OPT"/releases/*/ | sed -n '4,$p')
+    if [[ -n "$keep" ]]; then rm -rf $keep; fi
+  else
+    bad "the new build did not come up; back to $(basename "$prev")"
+    switch_to "$prev"; install_support_files; systemctl restart mujina
+    rm -rf "$REL"
+    git -C "$OPT/src" checkout -q --detach "$head"
+    die "update rolled back (journalctl -u mujina -n 80 shows why)"
+  fi
+}
+
+api_url() { local a; a=$(env_get MUJINA_API_LISTEN); printf 'http://%s/api/v0' "${a:-127.0.0.1:7785}"; }
+
+wait_mujina() { # API answering and the process staying up
+  local i
+  for i in $(seq "$1"); do
+    if curl -fsS --max-time 3 "$(api_url)/health" >/dev/null 2>&1 && systemctl is-active --quiet mujina; then
+      sleep 10; systemctl is-active --quiet mujina && return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# ── Check ────────────────────────────────────────────────────────────────────
+cmd_check() {
+  local fails=0
+  f() { bad "$1"; [[ -n "${2:-}" ]] && info "${D}fix:${N} $2"; fails=$((fails + 1)); }
+  step "Mujina"
+  if [[ -L $OPT/current ]]; then ok "release $(cat "$VERSION_FILE" 2>/dev/null || echo '?')"; else f "not installed in $OPT" "sudo deploy/install.sh (from a clone)"; return 1; fi
+  if systemctl is-active --quiet mujina; then ok "mujina.service running"; else f "mujina.service is $(systemctl is-active mujina || true)" "sudo systemctl start mujina; journalctl -u mujina -n 50"; fi
+  systemctl is-active --quiet mujina-watchdog.timer && ok "watchdog timer on" || f "mujina-watchdog.timer off" "sudo systemctl enable --now mujina-watchdog.timer"
+  local miner=""
+  miner=$(curl -fsS --max-time 5 "$(api_url)/miner" 2>/dev/null || true)
+  if [[ -n "$miner" ]]; then
+    ok "API answers at $(api_url)"
+    python3 -I - "$miner" <<'PY' || fails=$((fails + 1))
+import json, sys
+m = json.loads(sys.argv[1])
+G, Y, R, N = "\033[32m", "\033[33m", "\033[31m", "\033[0m"
+import os
+if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+    G = Y = R = N = ""
+bad = 0
+boards = m.get("boards") or []
+hs = sum(t.get("hashrate", 0) or 0 for b in boards for t in (b.get("threads") or []))
+if boards:
+    print(f"  {G}✔{N} {len(boards)} board(s): " + ", ".join(b.get("name", "?") for b in boards))
+else:
+    print(f"  {Y}!{N} no boards: plug them in (USB); `lsusb | grep c0de` should list them")
+srcs = m.get("sources") or []
+if not srcs:
+    print(f"  {R}✘{N} no mining source")
+    print("    fix: web page → Settings → Mining source (link a node, or a pool)")
+    bad += 1
+for s in srcs:
+    lane = (s.get("chain") or "-").upper()
+    state = "has work" if s.get("has_work") else "no work yet"
+    mark = f"{G}✔{N}" if s.get("has_work") else f"{Y}!{N}"
+    print(f"  {mark} {lane}: {s.get('name')} — {state}{' (replacing the old one)' if s.get('pending') else ''}")
+sys.exit(1 if bad else 0)
+PY
+  else
+    f "the API does not answer at $(api_url)" "journalctl -u mujina -n 50"
+  fi
+  local url port; url=$(page_url); port=${url##*:}; port=${port%/}
+  local scheme=http; [[ $url == https* ]] && scheme=https
+  local code; code=$(curl -ks -o /dev/null -w '%{http_code}' --max-time 5 "$scheme://127.0.0.1:$port/" || true)
+  [[ $code == 200 ]] && ok "web page answers: $url" || f "web page at $url answers ${code:-nothing}" "check MUJINA_UI_LISTEN in $ENV_FILE and the firewall (sudo ufw allow from <your LAN> to any port $port)"
+  if [[ -f $STATE/console-auth.json && ! -r $STATE/console-auth.json ]]; then info "admin password: run with sudo to check"
+  elif has_password; then ok "admin password set"
+  else f "no admin password yet" "open $url and enter the setup code (sudo mujinactl setup-code)"; fi
+  if [[ -n "$(env_get MUJINA_UI_TLS_CERT)" ]]; then
+    local end; end=$(openssl x509 -in "$(env_get MUJINA_UI_TLS_CERT)" -noout -enddate 2>/dev/null | sed 's/notAfter=//' || true)
+    ok "HTTPS (certificate valid until ${end:-?})"
+  else warn "plain HTTP: the admin password crosses your LAN unencrypted (sudo mujinactl https on)"; fi
+
+  step "Boards' USB"
+  [[ -f $UDEV_RULE ]] && ok "udev rule $UDEV_RULE" || f "udev rule missing" "sudo mujinactl update (reinstalls it)"
+  [[ " $(id -nG "$MJ_USER" 2>/dev/null || true) " == *" dialout "* ]] && ok "$MJ_USER is in dialout" || f "$MJ_USER is not in dialout" "sudo usermod -aG dialout $MJ_USER; sudo systemctl restart mujina"
+  local dev any=0
+  for dev in /sys/bus/usb/devices/*; do
+    [[ -f $dev/idVendor && $(cat "$dev/idVendor") == c0de ]] || continue
+    any=1
+    local pc; pc=$(cat "$dev/power/control" 2>/dev/null || echo '?')
+    [[ $pc == on ]] && ok "$(basename "$dev") $(cat "$dev/product" 2>/dev/null): autosuspend off" || f "$(basename "$dev"): USB power/control is $pc" "sudo udevadm trigger --subsystem-match=usb (the rule sets it to on)"
+  done
+  [[ $any == 1 ]] || info "no board plugged in right now"
+  if systemctl is-active --quiet ModemManager 2>/dev/null; then ok "ModemManager runs, and leaves the boards alone (udev rule)"; fi
+
+  step "Node helper"
+  [[ -x $HELPER ]] && ok "$HELPER" || f "node helper missing" "sudo mujinactl update"
+  if [[ -f $SUDOERS ]]; then
+    if [[ $EUID -eq 0 ]]; then visudo -cqf "$SUDOERS" && ok "sudoers rule valid" || f "$SUDOERS does not pass visudo" "sudo mujinactl update"; else ok "sudoers rule present"; fi
+  else f "sudoers rule missing: the web page can't run fixes" "sudo mujinactl update"; fi
+
+  step "Nodes"
+  local u
+  for u in bitcoind bchn; do
+    if systemctl cat "$u.service" >/dev/null 2>&1; then
+      systemctl is-active --quiet "$u" && ok "$u.service running" || f "$u.service is $(systemctl is-active "$u" || true)" "sudo systemctl start $u; journalctl -u $u -n 50"
+    fi
+  done
+  info "Mining links and node checks: web page → Settings → Mining source (Test)"
+
+  step "Disk"
+  local fr; fr=$(df -BG --output=avail /var/lib | sed -n 2p | tr -dc 0-9)
+  [[ ${fr:-0} -ge 5 ]] && ok "/var/lib: ${fr} GB free" || f "/var/lib has ${fr:-0} GB free" "free some space (a full disk stops the nodes)"
+
+  if systemctl cat peer-guard.timer >/dev/null 2>&1; then
+    step "peer-guard"
+    systemctl is-active --quiet peer-guard.timer && ok "peer-guard timer on" || f "peer-guard.timer off" "sudo mujinactl peer-guard on"
+  fi
+  echo
+  if [[ $fails -eq 0 ]]; then printf '%sAll good.%s\n' "$G" "$N"; else printf '%s%s problem(s) above.%s\n' "$R" "$fails" "$N"; return 1; fi
+}
+
+# ── peer-guard ───────────────────────────────────────────────────────────────
+cmd_peer_guard() {
+  case "${1:-status}" in
+    on)
+      need_root peer-guard
+      local src=$OPT/current/deploy/peer-guard
+      install -d -m 0750 -o root -g "$MJ_USER" "$STATE/peer-guard"
+      install -m 0755 -o root -g root "$src/peer-guard-fw" /usr/local/sbin/peer-guard-fw
+      # The node ports the firewall helper may block networks on: the
+      # linked nodes' peer ports.
+      python3 -I - "$ENV_FILE" > /etc/peer-guard-fw.ports <<'PY'
+import os, re, sys
+env = {}
+for line in open(sys.argv[1]):
+    m = re.match(r"\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", line)
+    if m and not line.lstrip().startswith("#"):
+        env[m.group(1)] = m.group(2).strip('"')
+ports = set()
+for conf in (env.get("MUJINA_BTC_CONF") or os.path.join(env.get("MUJINA_BTC_DATADIR", "/nonexistent"), "bitcoin.conf"),
+             os.path.join(env.get("MUJINA_BCH_DATADIR", "/nonexistent"), "bitcoin.conf")):
+    port = None
+    try:
+        for l in open(conf):
+            m = re.match(r"\s*port\s*=\s*(\d+)", l)
+            if m:
+                port = int(m.group(1))
+    except OSError:
+        continue
+    ports.add(port or 8333)
+print(" ".join(str(p) for p in sorted(ports)))
+PY
+      install -m 0644 "$src/peer-guard.service" /etc/systemd/system/peer-guard.service
+      install -m 0644 "$src/peer-guard.timer" /etc/systemd/system/peer-guard.timer
+      systemctl daemon-reload
+      systemctl enable --now peer-guard.timer >/dev/null 2>&1
+      ok "peer-guard on (every 5 minutes; record in $STATE/peer-guard; the web page's Peers tab shows it)"
+      info "firewall blocks on ports: $(cat /etc/peer-guard-fw.ports) (only with ufw active)"
+      ;;
+    off)
+      need_root peer-guard
+      systemctl disable --now peer-guard.timer >/dev/null 2>&1 || true
+      ok "peer-guard off (its record is kept; bans already on the nodes stay until they end)"
+      ;;
+    status)
+      if systemctl cat peer-guard.timer >/dev/null 2>&1; then
+        MUJINA_ENV_FILE=$ENV_FILE PEER_GUARD_DIR=$STATE/peer-guard python3 -I "$OPT/current/deploy/peer-guard/peer-guard.py" status
+      else info "peer-guard is not installed (sudo mujinactl peer-guard on)"; fi
+      ;;
+    *) die "usage: mujinactl peer-guard on|off|status" ;;
+  esac
+}
+
+# ── Uninstall ────────────────────────────────────────────────────────────────
+cmd_uninstall() {
+  need_root uninstall
+  local purge=0; [[ "${1:-}" == --purge ]] && purge=1
+  yes_no "Remove Mujina (the nodes and their data stay)?" n || die "nothing removed"
+  systemctl disable --now mujina.service mujina-watchdog.timer peer-guard.timer >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/mujina.service /etc/systemd/system/mujina-watchdog.{service,timer} \
+        /etc/systemd/system/peer-guard.{service,timer} /usr/local/sbin/peer-guard-fw /etc/peer-guard-fw.ports \
+        "$SUDOERS" "$UDEV_RULE" "$HELPER" /usr/local/bin/mujinactl
+  rmdir /usr/local/libexec/mujina 2>/dev/null || true
+  systemctl daemon-reload; udevadm control --reload-rules || true
+  rm -rf "$OPT"
+  if [[ $purge == 1 ]]; then
+    rm -rf "$STATE" "$ETC"
+    userdel "$MJ_USER" 2>/dev/null || true
+    ok "removed Mujina, its settings and its records"
+  else
+    ok "removed Mujina; kept $ETC and $STATE (sudo mujinactl uninstall --purge removes them too)"
+  fi
+  info "Nodes installed by mujinactl stay (bitcoind.service, bchn.service and their data)."
+}
+
+usage() { awk 'NR > 1 && !/^#/ {exit} NR > 1 {sub(/^# ?/, ""); print}' "${BASH_SOURCE[0]}"; }
+
+main() {
+  local cmd=${1:-help}; [[ $# -gt 0 ]] && shift
+  case "$cmd" in
+    install) cmd_install "$@" ;;
+    check) cmd_check || exit 1 ;;
+    update) cmd_update "$@" ;;
+    update-nodes) cmd_update_nodes ;;
+    install-nodes) cmd_install_nodes "$@" ;;
+    setup-code) cmd_setup_code ;;
+    reset-password) cmd_reset_password ;;
+    https) cmd_https "$@" ;;
+    peer-guard) cmd_peer_guard "$@" ;;
+    logs) exec journalctl -u mujina -f -n 100 ;;
+    uninstall) cmd_uninstall "$@" ;;
+    version) cat "$VERSION_FILE" 2>/dev/null || echo "not installed" ;;
+    help|-h|--help) usage ;;
+    *) usage; die "unknown command $cmd" ;;
+  esac
+}
+
+# Sourcing it (tests, container builds) loads the functions without running.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

@@ -1,18 +1,10 @@
-//! CPU mining backend.
+//! Software SHA-256 hashing for the simulated board (`--features sim`).
 //!
-//! Provides a virtual mining board that uses CPU cores for SHA-256 hashing.
-//! Useful for testing and development without physical ASIC hardware.
-//!
-//! # Configuration
-//!
-//! Enable via environment variables:
-//!
-//! - `MUJINA_CPUMINER_THREADS=N` - Number of mining threads (presence enables)
-//! - `MUJINA_CPUMINER_DUTY=P` - Duty cycle percentage (default: 50)
+//! Not a miner on its own: the simulated NerdQX in `board::nerd_sim` runs one
+//! of these threads so a development build finds real shares without
+//! hardware.
 
-mod config;
 mod hasher;
 mod thread;
 
-pub use config::CpuMinerConfig;
 pub use thread::CpuHashThread;

@@ -1,0 +1,6 @@
+# Mujina's web page may run its node helper as root, and nothing else.
+# The helper takes one verb (below) and a JSON request on stdin; it can only
+# read nodes, and make the few changes listed in its header, each confirmed
+# in the page with the admin password.
+mujina ALL=(root) NOPASSWD: /usr/local/libexec/mujina/mujina-node-helper scan, /usr/local/libexec/mujina/mujina-node-helper describe, /usr/local/libexec/mujina/mujina-node-helper plan, /usr/local/libexec/mujina/mujina-node-helper apply, /usr/local/libexec/mujina/mujina-node-helper rollback, /usr/local/libexec/mujina/mujina-node-helper backups
+Defaults!/usr/local/libexec/mujina/mujina-node-helper !requiretty, env_reset

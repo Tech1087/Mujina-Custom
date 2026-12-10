@@ -26,11 +26,13 @@ pub enum RegisterAddress {
     UartBaud = 0x28,
     UartRelay = 0x2C,
     CoreMailbox = 0x3C,
+    HwErrorCount = 0x4C,
     AnalogMux = 0x54,
     IoDriverStrength = 0x58,
     RingOscPadDisable = 0x68,
     MidstateConfig = 0xA4,
     SoftResetControl = 0xA8,
+    NonceTotalCount = 0x90,
     AdcCtrl1 = 0xB9,
 }
 
@@ -50,6 +52,8 @@ pub enum Register {
     RingOscPadDisable(RingOscPadDisable),
     MidstateConfig(MidstateConfig),
     SoftResetControl(SoftResetControl),
+    NonceTotalCount(NonceTotalCount),
+    HwErrorCount(HwErrorCount),
     AdcCtrl1(AdcCtrl1),
 }
 
@@ -79,6 +83,10 @@ impl Register {
             RegisterAddress::SoftResetControl => {
                 Register::SoftResetControl(SoftResetControl::decode(bytes))
             }
+            RegisterAddress::NonceTotalCount => {
+                Register::NonceTotalCount(NonceTotalCount::decode(bytes))
+            }
+            RegisterAddress::HwErrorCount => Register::HwErrorCount(HwErrorCount::decode(bytes)),
             RegisterAddress::AdcCtrl1 => Register::AdcCtrl1(AdcCtrl1::decode(bytes)),
         })
     }
@@ -98,6 +106,8 @@ impl Register {
             Register::RingOscPadDisable(_) => RegisterAddress::RingOscPadDisable,
             Register::MidstateConfig(_) => RegisterAddress::MidstateConfig,
             Register::SoftResetControl(_) => RegisterAddress::SoftResetControl,
+            Register::NonceTotalCount(_) => RegisterAddress::NonceTotalCount,
+            Register::HwErrorCount(_) => RegisterAddress::HwErrorCount,
             Register::AdcCtrl1(_) => RegisterAddress::AdcCtrl1,
         }
     }
@@ -117,8 +127,50 @@ impl Register {
             Register::RingOscPadDisable(r) => r.encode(dst),
             Register::MidstateConfig(r) => r.encode(dst),
             Register::SoftResetControl(r) => r.encode(dst),
+            Register::NonceTotalCount(r) => r.encode(dst),
+            Register::HwErrorCount(r) => r.encode(dst),
             Register::AdcCtrl1(r) => r.encode(dst),
         }
+    }
+}
+
+/// Nonce total counter (0x90), a free-running per-chip work counter.
+///
+/// Each count is one difficulty-1 nonce's worth of work (2^32 hashes),
+/// so the counter's rate is the chip's own hashrate, measured on the
+/// chip rather than estimated from the few nonces that pass the ticket
+/// mask. ESP-Miner's hashrate monitor (NerdQAxe+ family) reads it the
+/// same way: a broadcast read every few seconds, one reply per chip,
+/// `GH/s = delta * 2^32 / seconds / 1e9`. The counter wraps; take
+/// wrapping differences. Read-only in practice; writing zero resets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NonceTotalCount(pub u32);
+
+impl NonceTotalCount {
+    pub fn encode(&self, dst: &mut BytesMut) {
+        dst.put_u32(self.0);
+    }
+
+    pub fn decode(bytes: [u8; 4]) -> Self {
+        Self(u32::from_be_bytes(bytes))
+    }
+}
+
+/// Hardware-error counter (0x4C), BM1370: counts erroneous results in the
+/// same unit as [`NonceTotalCount`] (2^32 hashes per count), so
+/// `GH/s = delta * 2^32 / seconds / 1e9` is the hashrate lost to errors and
+/// valid + errors is what the chip worked. Cumulative and wrapping, like
+/// 0x90 (NerdQAxe++ firmware 1.1.1, `HashrateMonitor::onErrorReply`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwErrorCount(pub u32);
+
+impl HwErrorCount {
+    pub fn encode(&self, dst: &mut BytesMut) {
+        dst.put_u32(self.0);
+    }
+
+    pub fn decode(bytes: [u8; 4]) -> Self {
+        Self(u32::from_be_bytes(bytes))
     }
 }
 

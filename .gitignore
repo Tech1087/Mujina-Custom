@@ -1,3 +1,9 @@
 /target/
 /.cache/
 __pycache__/
+*.pyc
+*.log
+*.log.err
+.DS_Store
+mujina-tuner.json
+deploy/systemd/mujina.env

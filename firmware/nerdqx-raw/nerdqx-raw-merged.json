@@ -1,0 +1,6 @@
+{
+  "label": "nerdqx-raw 0.1.1 (Mujina drives the board)",
+  "kind": "raw",
+  "board": "nerdqx",
+  "notes": "USB bridge firmware for the NerdQX (c0de:caf2). 0.1.1: no more restarts when chip replies come back in bursts, and the Flash page can restart it into its bootloader (no BOOT button). Source: nerdqx-raw-0.1.1-source.zip. Merged image (bootloader, partition table, app) written at 0x0."
+}
