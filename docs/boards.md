@@ -74,9 +74,9 @@ measuring window.
 
 ## The auto-tuner
 
-A port of the NerdQAxePlus firmware tuner (`main/tuner/tuner_core.cpp`,
-`auto_tuner.cpp`): `tuner/core.rs` is the decision logic, `tuner/driver.rs`
-the glue (2 s tick, board writes, persistence, API).
+`tuner/core.rs` is the decision logic, `tuner/driver.rs` the glue (2 s
+tick, board writes, persistence, API). How to use it is under
+[Settings](#settings) below.
 
 The four chips share one rail, so voltage is board-wide; clocks are per
 chip, so the tuner runs a **base clock** plus a **trim** per chip (multiples

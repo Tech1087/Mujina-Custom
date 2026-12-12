@@ -93,8 +93,7 @@ machine:
 
 Each board model runs its own:
 
-- **NerdQX**: a port of the NerdQX firmware 1.1.1 tuner, run on the host:
-  a shared base clock plus a trim per chip, judged on each chip's valid and
+- **NerdQX**: runs on the host: a shared base clock plus a trim per chip, judged on each chip's valid and
   error counters; hashrate and efficiency modes; chip temperature, fan,
   power and current limits; a proven point restored on start.
 - **NerdQAxe++**: the thermal tuner: chip health from the chips' own

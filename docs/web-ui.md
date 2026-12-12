@@ -17,8 +17,9 @@ code the installer printed and a new password. Then, if no mining source is
 set up, it opens **Settings → Mining source** with the node finder already
 run.
 
-The one outside request is the BTC price from mempool.space, made by the
-miner (never the browser) every 5 minutes; Settings switches it off.
+Outside requests, all made by the miner (never the browser): the BTC price
+from mempool.space every 5 minutes (Settings switches it off), and GitHub's
+release list for stock firmware, only while the Flash page asks for it.
 
 ## Pages
 
@@ -110,11 +111,16 @@ image header at 0x0 and a partition table at 0x8000; a bundled image also
 against its `SHA256SUMS`. App-only update files (`esp-miner.bin`,
 `www.bin`) are refused.
 
-- **Bundled**: `firmware/nerdqx-raw/nerdqx-raw-merged.bin` (NerdQX bridge).
+- **Bundled**: the NerdQX bridge (`firmware/nerdqx-raw/`) and the
+  NerdQAxe++ bridge (`firmware/nerdqaxe-raw/`).
+- **Official stock firmware from GitHub**: the release files of
+  `shufps/ESP-Miner-NerdQAxePlus`, the same ones ESP-Miner's own update
+  installs; downloaded into the list on request.
 - **Uploaded**: anything added on the page, e.g. your own ESP-Miner build's
-  `esp-miner-factory-*.bin` or IxTech's official one, a nerdqaxe-raw image;
-  each with a name, a kind (raw or stock) and its board. Kept in
-  `$MUJINA_STATE_DIR/firmware/`.
+  `esp-miner-factory-*.bin`; each with a name, a kind (raw or stock) and its
+  board.
+
+Downloaded and uploaded images are kept in `$MUJINA_STATE_DIR/firmware/`.
 
 The page lists the boards on USB: raw boards (`c0de:caf2` NerdQX,
 `c0de:caf1` NerdQAxe++, with the name Mujina mines with them under) and

@@ -1,38 +1,37 @@
-> **This build:** the NerdQAxe++ tuner runs for NerdQAxe++ boards only (the
-> NerdQX runs the NerdQX tuner, `mujina-miner/src/tuner/core.rs`). Its code
-> is `mujina-miner/src/tuner/thermal.rs`; it is set per board on the web
-> UI's Boards page (Tuner & settings), or through `PATCH
-> /api/v0/boards/{name}/tuner` with a `thermal` object. Defaults for a board
-> it hasn't seen: `MUJINA_THERMAL_TUNE`, `MUJINA_THERMAL_TARGET_C`. State:
-> `mujina-thermal-tune.json` in the state directory.
-> Fans are the board's fan settings (firmware PID or fixed), kept across
-> restarts in `mujina-tuner.json`.
-
 # NerdQAxe++ thermal tuner
 
-A port of the auto-tuner from the NerdQAxe++ LAN v10.x ESP-Miner firmware
-(`main/autotune.cpp`, v10.7.2). It holds each board's ASIC temperature at
-a target by moving the hash clock and core voltage one notch at a time.
-The decision logic is the firmware's, line for line; only the plumbing
-differs. Source: `mujina-miner/src/api/thermal_tune.rs`.
+The NerdQAxe++ tuner holds the board's chip temperature at a target you
+choose, by moving the clock and the core voltage one notch at a time. Each
+NerdQAxe++ board has its own (NerdQX boards run the NerdQX tuner, described
+in [boards.md](boards.md#the-auto-tuner)). Code: `mujina-miner/src/tuner/thermal.rs`.
 
-## Enabling
+## Turning it on
 
-```bash
-MUJINA_THERMAL_TUNE=performance   # or: efficiency. Unset/off = clocks set by hand
-MUJINA_THERMAL_TARGET_C=65        # 45-66, default 65
-```
+Web page → **Boards** → the board → **Tuner & settings** → *NerdQAxe++ tuner*:
 
-It is Mujina's only automatic tuner (Mujina's own profile-based
-auto-tuner was removed). While `MUJINA_THERMAL_TUNE` is set:
+1. **Tuner** on.
+2. **Mode**: *Performance* walks the clock up to the heat limit and adds
+   voltage only where the chips need it; *Efficiency* walks the clock down
+   for the best J/TH.
+3. **Target chip temperature**, 45–66 °C (65 by default).
+4. Optionally narrow the **clock range**, **voltage range**, the
+   **regulator (VRM) limits** and the **regulator current limit**.
+5. **Apply**. Tick *Also apply to the other boards of this model* to set
+   every NerdQAxe++ the same way.
 
-- `PATCH /boards/{name}/tuning` returns 409 for NerdQAxe++ boards, even with
-  a board's tuner disabled or reverted: the tuner tracks the voltage it
-  commanded and cannot read it back, so it must be the only writer. Unset
-  `MUJINA_THERMAL_TUNE` to tune by hand;
-- fans are never touched.
+A board Mujina hasn't seen starts with the tuner **off**, at the manual
+point (the firmware's 600 MHz / 1,150 mV). `MUJINA_THERMAL_TUNE`
+(`performance` / `efficiency`) and `MUJINA_THERMAL_TARGET_C` in
+`/etc/mujina/mujina.env` change that default for new boards only.
 
-Only NerdQAxe++ boards are tuned. Each board has its own tuner.
+While the tuner is on it is the only thing that sets clock and voltage:
+`PATCH /api/v0/boards/{name}/tuning` answers 409 until it is turned off.
+Fans are set separately (*Fans* in the same dialog); set the fan target
+under the tuner's target, or the fans hold the chips at the target and the
+tuner has nothing to climb into (the dialog warns about this).
+
+The tuner's state (learned clock, saved point, settings) is kept per board
+in `mujina-thermal-tune.json` in the state folder.
 
 ## What it does
 
@@ -59,16 +58,14 @@ Only NerdQAxe++ boards are tuned. Each board has its own tuner.
 | Saved | the operating point after 3 consecutive holds |
 
 The first decision comes about 5 minutes after the board appears. From the
-default 525 MHz / 1150 mV, climbing to the thermal ceiling takes one notch
+manual point (600 MHz / 1,150 mV), climbing to the thermal ceiling takes one notch
 per 5 minutes, as on the firmware. Once a point is saved, the next start
 goes straight to it.
 
 ## Per-board settings
 
-Each board can have its own mode, target and envelope, set from the
-console (Boards → Adjust) or the API, and kept in
-`mujina-thermal-tune.json` under the board's serial. A board without its
-own mode or target uses `MUJINA_THERMAL_TUNE` / `MUJINA_THERMAL_TARGET_C`.
+Set in the dialog above, or with `PATCH /api/v0/boards/{name}/tuner` and a
+`thermal` object; kept under the board's serial.
 
 | Setting | Default | Range |
 |---|---|---|
@@ -84,18 +81,19 @@ can only be lowered: the board still shuts off above 70 C whatever they say.
 
 **Forget learned clock** drops the plateau, the hold count and the saved
 operating point; the tuner settles 60 s and climbs again from where the
-board is.
+board is. **Default limits** puts the ranges and regulator limits back.
 
 ```bash
-curl -s -X PATCH localhost:7785/api/v0/boards/<name>/thermal-tune \
-  -H 'content-type: application/json' -d '{"freq_max_mhz": 776, "vr_backoff_c": 60}'
-curl -s -X PATCH localhost:7785/api/v0/boards/<name>/thermal-tune \
-  -H 'content-type: application/json' -d '{"reset_limits": true}'
-curl -s -X PATCH localhost:7785/api/v0/boards/<name>/thermal-tune \
-  -H 'content-type: application/json' -d '{"forget_learned": true}'
+API=http://127.0.0.1:7785/api/v0/boards/<name>/tuner
+curl -s -X PATCH $API -H 'content-type: application/json' \
+  -d '{"enabled": true, "thermal": {"mode": "performance", "target_c": 63}}'
+curl -s -X PATCH $API -H 'content-type: application/json' \
+  -d '{"thermal": {"freq_max_mhz": 776, "vr_backoff_c": 60}}'
+curl -s -X PATCH $API -H 'content-type: application/json' -d '{"thermal": {"reset_limits": true}}'
+curl -s -X PATCH $API -H 'content-type: application/json' -d '{"thermal": {"forget_learned": true}}'
 ```
 
-## Clock and voltage, each on its own (2026-11-21)
+## Clock and voltage, each on its own
 
 The firmware adds 10 mV with every 12 MHz. Starting low, as these boards
 did at 405 MHz / 1,150 mV, that reached 1,250 mV at 525 MHz, long before the
@@ -169,7 +167,7 @@ fell, the old tuner read that as a hashrate emergency and switched itself
 off (saved), the rail sagged again with nothing to re-write it, and the
 watchdog restarted Mujina four minutes later.
 
-Now, after the NerdQX tuner (ESP-Miner-NerdQAxePlus 1.1.2), current is a
+Current is a
 limit like temperature: the evaluation steps down above the board's
 current limit and doesn't climb without room under it, and two fast guards
 act within seconds on a reading near the trip or a collapsed rail. A
@@ -177,8 +175,8 @@ hashrate emergency reverts and pauses rather than switching the tuner off.
 
 The board also reads the regulator's status registers every 2 s. Any fault
 or warning (over-current, undervoltage, overtemperature, input) is logged
-with its decoded flags, counted, shown on the board card and sent to
-Discord, and the latched bits are cleared so the next event shows up too.
+with its decoded flags, counted and shown on the board card, and the
+latched bits are cleared so the next event shows up too.
 Output-off and not-power-good count only while the rail is up: they are
 set by design before the rail is brought up and after an overheat latch.
 
@@ -193,7 +191,7 @@ set by design before the rail is brought up and after an overheat latch.
 - **Reject rate** is not tracked (the firmware only displayed it).
 - **Re-climb margin.** The firmware climbs back toward the plateau at any
   temperature under target. Here it waits until the average is 2 C under
-  target: on 2026-11-10, board A, held at 776 MHz and 66.0 C (target 66),
+  target: one board held at 776 MHz and 66.0 C (target 66),
   re-climbed to 788 MHz and was latched off by the overheat backstop eight
   minutes later (chips 69 C, regulator 70.25 C).
 - **Regulator temperature.** The firmware's tuner watches only the chips,
@@ -206,13 +204,13 @@ set by design before the rail is brought up and after an overheat latch.
   like 549 MHz was silently skipped). The tuner keeps the requested value,
   as the firmware did.
 - **Persistence.** `mujina-thermal-tune.json` in `MUJINA_STATE_DIR`, keyed by
-  board serial: the saved operating point and whether the tuner is enabled
-  for that board. Mode and target come from the environment.
+  board serial: the saved operating point, whether the tuner is on, and the
+  board's mode, target and limits.
 
 ## Removed: undervolt extension
 
 An optional voltage-trimming extension (`MUJINA_THERMAL_UNDERVOLT`) was
-tried on 2026-10-08 and removed. It judged cuts by hardware errors, but
+tried and removed. It judged cuts by hardware errors, but
 starved BM1370 cores stop returning nonces instead of returning bad ones:
 two boards were trimmed from ~12 TH/s to ~3.3 TH/s overnight at a 0.00%
 error rate. The tuner follows the firmware's voltage schedule only. A
@@ -241,25 +239,25 @@ ramps.
 ## API
 
 ```bash
-curl -s localhost:7785/api/v0/boards/<name>/thermal-tune | jq
-curl -s -X PATCH localhost:7785/api/v0/boards/<name>/thermal-tune \
+curl -s localhost:7785/api/v0/boards/<name>/tuner | jq .thermal
+curl -s -X PATCH localhost:7785/api/v0/boards/<name>/tuner \
   -H 'content-type: application/json' -d '{"enabled": true}'
-curl -s -X PATCH localhost:7785/api/v0/boards/<name>/thermal-tune \
-  -H 'content-type: application/json' -d '{"target_c": 63}'
+curl -s -X PATCH localhost:7785/api/v0/boards/<name>/tuner \
+  -H 'content-type: application/json' -d '{"thermal": {"target_c": 63}}'
 ```
 
 `GET` returns state (`SETTLING`, `EVALUATING`, `STEPPING_UP`,
 `STEPPING_DOWN`, `CONVERGED`, `CAPPED_HIGH`, `CAPPED_LOW`, `REVERTED`,
 `DISABLED`), current clock/voltage, plateau, delivered rail voltage, time to
 the next decision and the last 64 decisions. `enabled` persists across
-restarts; `mode` and `target_c` set this way last until restart.
+restarts, and so do `mode` and `target_c`.
 
 After a hashrate emergency the board stays at the reverted point and the
 tuner pauses 30 minutes, then carries on. A second emergency within two
 hours stops the tuning (`stopped: true`, state `REVERTED`) until it is
 re-enabled or Mujina restarts; its guards (chip and regulator temperature,
-current, rail) keep running meanwhile. A tuner switched off by a revert in
-a Mujina before 2026-11-20 stays off until re-enabled.
+current, rail) keep running meanwhile.
 
 `GET` also reports `current_a` (last reading), `peak_current_a` (peak of the
-last window) and `current_trip_a`; `PATCH` accepts `amps_max`.
+last window) and `current_trip_a`; the `thermal` object of `PATCH` accepts
+`amps_max`.
