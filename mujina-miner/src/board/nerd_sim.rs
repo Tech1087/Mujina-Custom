@@ -4,6 +4,12 @@
 //! NerdQAxe++) or `MUJINA_SIM=both`. One CPU hash thread at a low duty
 //! provides real shares (`MUJINA_SIM_DUTY`, default 10%).
 //!
+//! `MUJINA_SIM_SHOW=model` (demos, screenshots): the CPU gets an easy share
+//! target (several shares a second), and each share is credited with the
+//! modelled hashrate for the time since the board's last share, so the
+//! hashrate and efficiency read as a real board's would. The shares stay
+//! real and valid; those that meet the source's target are sent as usual.
+//!
 //! The model: chip power ~ f x V^2, die temperature follows ambient +
 //! thermal resistance x power with a 20 s lag, fans lower the thermal
 //! resistance. Each chip has a silicon limit that rises 9 MHz per 10 mV:
@@ -156,6 +162,7 @@ pub async fn create(
         serial_number: Some(serial.into()),
     };
     let name = name.to_string();
+    let thread_name = name.clone();
     let model = Arc::new(Mutex::new(Model {
         p,
         freqs: [p.default_mhz; CHIPS],
@@ -337,8 +344,19 @@ pub async fn create(
         }
     });
 
+    // Named after the board, as a real board's thread is (the board's
+    // page and the board-to-lane rules go by it).
+    let cpu = CpuHashThread::new(thread_name, duty);
     let threads: Vec<Box<dyn HashThread>> =
-        vec![Box::new(CpuHashThread::new("Sim Core 0".to_string(), duty))];
+        if std::env::var("MUJINA_SIM_SHOW").is_ok_and(|v| v == "model") {
+            vec![Box::new(ShowModel {
+                inner: cpu,
+                model: model.clone(),
+                last: Arc::new(Mutex::new(std::time::Instant::now())),
+            })]
+        } else {
+            vec![Box::new(cpu)]
+        };
     Ok(BackplaneConnector {
         info,
         threads,
@@ -346,4 +364,90 @@ pub async fn create(
         command_tx: Some(command_tx),
         shutdown: None,
     })
+}
+
+/// The CPU thread, with each share credited with the modelled hashrate
+/// (`MUJINA_SIM_SHOW=model`).
+struct ShowModel {
+    inner: CpuHashThread,
+    model: Arc<Mutex<Model>>,
+    last: Arc<Mutex<std::time::Instant>>,
+}
+
+impl ShowModel {
+    fn wrap(
+        &self,
+        mut task: crate::asic::hash_thread::HashTask,
+    ) -> crate::asic::hash_thread::HashTask {
+        // Easy enough for the CPU to find shares every fraction of a second,
+        // whatever target the scheduler sized for the modelled hashrate.
+        let easy = crate::types::Difficulty::from_f64(1e-5).to_target();
+        if easy > task.share_target {
+            task.share_target = easy;
+        }
+        let (tx, mut rx) = mpsc::channel(256);
+        let out = std::mem::replace(&mut task.share_tx, tx);
+        let (model, last) = (self.model.clone(), self.last.clone());
+        tokio::spawn(async move {
+            while let Some(mut share) = rx.recv().await {
+                let hs: f64 = {
+                    let m = model.lock().unwrap_or_else(|e| e.into_inner());
+                    (0..CHIPS).map(|i| m.ghs(i)).sum::<f64>() * 1e9
+                };
+                let secs = {
+                    let mut l = last.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = std::time::Instant::now();
+                    let d = now.duration_since(*l).as_secs_f64();
+                    *l = now;
+                    d.min(600.0)
+                };
+                share.expected_work =
+                    crate::types::Difficulty::from_f64((hs * secs / 4_294_967_296.0).max(1e-9))
+                        .to_target()
+                        .to_work();
+                if out.send(share).await.is_err() {
+                    break;
+                }
+            }
+        });
+        task
+    }
+}
+
+#[async_trait::async_trait]
+impl HashThread for ShowModel {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn capabilities(&self) -> &crate::asic::hash_thread::HashThreadCapabilities {
+        self.inner.capabilities()
+    }
+    async fn configure(&mut self) -> Result<()> {
+        self.inner.configure().await
+    }
+    async fn update_task(
+        &mut self,
+        task: crate::asic::hash_thread::HashTask,
+    ) -> Result<Option<crate::asic::hash_thread::HashTask>> {
+        let task = self.wrap(task);
+        self.inner.update_task(task).await
+    }
+    async fn replace_task(
+        &mut self,
+        task: crate::asic::hash_thread::HashTask,
+    ) -> Result<Option<crate::asic::hash_thread::HashTask>> {
+        let task = self.wrap(task);
+        self.inner.replace_task(task).await
+    }
+    async fn go_idle(&mut self) -> Result<Option<crate::asic::hash_thread::HashTask>> {
+        self.inner.go_idle().await
+    }
+    fn take_event_receiver(
+        &mut self,
+    ) -> Option<mpsc::Receiver<crate::asic::hash_thread::HashThreadEvent>> {
+        self.inner.take_event_receiver()
+    }
+    fn status(&self) -> crate::asic::hash_thread::HashThreadStatus {
+        self.inner.status()
+    }
 }

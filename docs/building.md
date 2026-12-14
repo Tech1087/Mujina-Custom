@@ -49,6 +49,14 @@ MUJINA_STRATUM_URL=stratum+tcp://pool.example:3333 MUJINA_STRATUM_USER=bc1q...ri
 `setup-code`. Without any source set up, `MUJINA_DUMMY_SOURCE=1` gives the
 boards a dummy job to hash.
 
+The CPU hashes at kilohashes, so the page reads a tiny hashrate against the
+model's terahashes. `MUJINA_SIM_SHOW=model` (for demos and screenshots)
+gives the CPU an easy share target and credits each share with the
+modelled hashrate for the time since the board's last one, so hashrate,
+efficiency and odds read as a real board's would. The shares stay real:
+those that meet the pool's or node's target are sent as usual.
+`MUJINA_SIM_DUTY` sets the CPU's share (default 10%).
+
 To mine against your own node in development, use regtest:
 
 ```bash
