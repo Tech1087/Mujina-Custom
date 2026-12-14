@@ -169,22 +169,22 @@ mod tests {
         // Let it breathe some more after flash
         tokio::time::sleep(Duration::from_secs(1)).await;
 
-        let writes = writes.lock().unwrap();
+        {
+            let writes = writes.lock().unwrap();
 
-        // Should see white (breathing), then orange (flash), then white again (resumed)
-        let flash_idx = writes
-            .iter()
-            .position(|(c, _)| *c == RgbColor::ORANGE)
-            .expect("expected an orange flash write");
-
-        assert!(
-            writes[flash_idx + 1..]
+            // Should see white (breathing), then orange (flash), then white again (resumed)
+            let flash_idx = writes
                 .iter()
-                .any(|(c, _)| *c == RgbColor::WHITE),
-            "expected white writes after flash (breathing resumed)",
-        );
+                .position(|(c, _)| *c == RgbColor::ORANGE)
+                .expect("expected an orange flash write");
 
-        drop(writes);
+            assert!(
+                writes[flash_idx + 1..]
+                    .iter()
+                    .any(|(c, _)| *c == RgbColor::WHITE),
+                "expected white writes after flash (breathing resumed)",
+            );
+        }
         status_led.off().await;
     }
 }

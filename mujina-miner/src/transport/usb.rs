@@ -60,6 +60,7 @@ mod platform {
 
 /// Information about a discovered USB device.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct UsbDeviceInfo {
     /// USB vendor ID
     pub vid: u16,
@@ -248,20 +249,5 @@ fn build_device_info(device: &DeviceInfo) -> UsbDeviceInfo {
         manufacturer: device.manufacturer_string().map(str::to_string),
         product: device.product_string().map(str::to_string),
         device_path: platform::device_path(device),
-    }
-}
-
-#[cfg(test)]
-impl Default for UsbDeviceInfo {
-    fn default() -> Self {
-        Self {
-            vid: 0,
-            pid: 0,
-            bcd_device: 0,
-            serial_number: None,
-            manufacturer: None,
-            product: None,
-            device_path: String::new(),
-        }
     }
 }
