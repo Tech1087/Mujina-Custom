@@ -23,7 +23,8 @@ release list for stock firmware, only while the Flash page asks for it.
 
 ## Pages
 
-**Dashboard.** Ring gauges for hashrate (10-minute average against what the
+**Dashboard.** While boards are on a fallback, a line at the top says
+where and why. Ring gauges for hashrate (10-minute average against what the
 chips' clocks should give), efficiency, input power, the hottest chip against
 the shutoff, and shares a minute against the target. The hashrate chart
 (10 minutes, hour, day), a card per chain (mining height and template age,
@@ -74,13 +75,20 @@ log for the last 1, 6, 24 or 72 hours.
 
 **Flash.** See below.
 
-**Pool.** With the pool lane on: the pool, its difficulty, shares with the
-pool's answers, jobs and events.
+**Pool.** While a pool runs (in use, or as a fallback): the pool, its
+difficulty, shares with the pool's answers, jobs and events. With a backup
+pool running too, **Pool 1** / **Pool 2 (backup)** switch between them (the
+one the boards mine is shown first). A pool that refused Mujina gets a box
+at the top: what it answered, what that means, and what to do.
 
 **Settings.**
 
 - **Mining source**: a card per lane (Pool, Bitcoin, Bitcoin Cash) with its
-  state and **Change** / **Turn off**; **Nodes on this machine** (the node
+  state (in use, a fallback and what it is doing, or off) and **Change** /
+  **Turn off** (a lane turned off stays a fallback) / **Mine to it now**;
+  the Pool card's **backup pool**; the **Fallback** panel (the chain in
+  order, what each step is doing, and the switch for falling back to lanes
+  not in use); **Nodes on this machine** (the node
   finder) with **Mine to it?** per node; **Enter one by hand**; and **Which
   board mines what**. Linking a node runs the test checklist first, and
   every fix is shown as a diff and confirmed with the password. All of it

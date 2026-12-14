@@ -687,6 +687,17 @@ pub struct PoolRequest {
     pub password: String,
     #[serde(default)]
     pub coin: String,
+    /// 1 = the pool, 2 = the backup pool.
+    #[serde(default)]
+    pub slot: u8,
+    /// Pool 1: mine to it now (add it to the lanes in use), or keep it as
+    /// a fallback for when the nodes have no work.
+    #[serde(default = "yes")]
+    pub use_now: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Can the pool be reached, and does a V1 pool answer `mining.subscribe`?

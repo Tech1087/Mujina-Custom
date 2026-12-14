@@ -69,6 +69,9 @@ pub struct StratumV1Client {
     /// Initial difficulty to suggest during the handshake (before the main
     /// event loop). Subsequent re-suggestions arrive via `ClientCommand`.
     initial_suggest_difficulty: Option<f64>,
+
+    /// The pool record its messages go to (the Pool page).
+    stats: crate::job_source::pool_stats::Pool,
 }
 
 /// Protocol state after successful subscription.
@@ -103,6 +106,7 @@ impl StratumV1Client {
             next_id: 1,
             state: None,
             initial_suggest_difficulty: None,
+            stats: Default::default(),
         }
     }
 
@@ -122,7 +126,14 @@ impl StratumV1Client {
             next_id: 1,
             state: None,
             initial_suggest_difficulty,
+            stats: Default::default(),
         }
+    }
+
+    /// Record this connection's messages for `pool` (pool 1 or the backup).
+    pub fn with_stats(mut self, pool: crate::job_source::pool_stats::Pool) -> Self {
+        self.stats = pool;
+        self
     }
 
     /// Get next message ID and increment counter.
@@ -381,13 +392,13 @@ impl StratumV1Client {
                     Ok(())
                 } else {
                     Err(StratumError::AuthorizationFailed(
-                        "Pool returned false".to_string(),
+                        "no reason given".to_string(),
                     ))
                 }
             }
             JsonRpcMessage::Response {
                 error: Some(error), ..
-            } => Err(StratumError::AuthorizationFailed(format!("{:?}", error))),
+            } => Err(StratumError::AuthorizationFailed(error_text(&error))),
             _ => Err(StratumError::UnexpectedResponse(
                 "Invalid authorize response".to_string(),
             )),
@@ -547,10 +558,8 @@ impl StratumV1Client {
             }
             "client.reconnect" => {
                 // Pool is requesting reconnect - treat as disconnection
-                crate::job_source::pool_stats::event(&format!(
-                    "the pool asked to reconnect {}",
-                    params
-                ));
+                self.stats
+                    .event(&format!("the pool asked to reconnect {}", params));
                 return Err(StratumError::Disconnected);
             }
             "client.show_message" => {
@@ -563,14 +572,13 @@ impl StratumV1Client {
                     .take(300)
                     .collect::<String>();
                 tracing::info!(message = %text, "Message from the pool");
-                crate::job_source::pool_stats::event(&format!("message from the pool: {text}"));
+                self.stats.event(&format!("message from the pool: {text}"));
             }
             _ => {
                 // Unknown notification - log and ignore
                 tracing::warn!(method = %method, "Unknown notification method");
-                crate::job_source::pool_stats::event(&format!(
-                    "the pool sent {method} (not handled)"
-                ));
+                self.stats
+                    .event(&format!("the pool sent {method} (not handled)"));
             }
         }
         Ok(())
@@ -1474,5 +1482,45 @@ mod tests {
             .unwrap()
             .expect_err("client should disconnect");
         assert!(!err.is_fatal(), "disconnect must be retryable: {:?}", err);
+    }
+}
+
+/// A Stratum error as a pool's words: `[24, "Unauthorized worker", null]`
+/// (the usual form) becomes `Unauthorized worker (24)`.
+fn error_text(error: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match error {
+        Value::Array(a) => match (a.first(), a.get(1).and_then(Value::as_str)) {
+            (Some(Value::Number(code)), Some(msg)) => format!("{msg} ({code})"),
+            (_, Some(msg)) => msg.to_string(),
+            _ => error.to_string(),
+        },
+        Value::Object(o) => o
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| error.to_string()),
+        Value::String(t) => t.clone(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod error_text_tests {
+    use super::error_text;
+    use serde_json::json;
+
+    #[test]
+    fn pool_errors_read_as_words() {
+        assert_eq!(
+            error_text(&json!([24, "Unauthorized worker", null])),
+            "Unauthorized worker (24)"
+        );
+        assert_eq!(
+            error_text(&json!({"code": 1, "message": "bad user"})),
+            "bad user"
+        );
+        assert_eq!(error_text(&json!("nope")), "nope");
+        assert_eq!(error_text(&json!(7)), "7");
     }
 }

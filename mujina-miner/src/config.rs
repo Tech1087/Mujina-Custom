@@ -116,11 +116,63 @@ pub fn validate_pool_url(url: &str) -> Result<(), &'static str> {
     let Some((host, port)) = authority.rsplit_once(':') else {
         return Err("pool URL needs a port, e.g. stratum+tcp://pool.example.com:3333");
     };
+    if port.parse::<u16>().is_err() {
+        return Err("pool URL port must be a number from 0 to 65535");
+    }
+    check_pool_host(host)
+}
+
+/// A pool host must be a host name or an IP address. Only digits (`3333`)
+/// is almost always the port typed into the host field, and digits with
+/// dots must make a whole IPv4 address (`192.0.2.10`): a pool or a node on
+/// another machine of the LAN can be given by its address.
+pub fn check_pool_host(host: &str) -> Result<(), &'static str> {
+    let host = host.trim();
     if host.is_empty() {
         return Err("pool URL has no host");
     }
-    if port.parse::<u16>().is_err() {
-        return Err("pool URL port must be a number from 0 to 65535");
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .map(|_| ())
+            .map_err(|_| "not a valid IPv6 address");
+    }
+    if host.contains(':') {
+        return host
+            .parse::<std::net::Ipv6Addr>()
+            .map(|_| ())
+            .map_err(|_| "not a valid host: an IPv6 address goes in [brackets]");
+    }
+    if host.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("enter the pool's host name or IP address, not the port");
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return host
+            .parse::<std::net::Ipv4Addr>()
+            .map(|_| ())
+            .map_err(|_| "not a valid IP address: four numbers from 0 to 255, e.g. 192.0.2.10");
+    }
+    if host.len() > 253 {
+        return Err("the host name is too long");
+    }
+    let labels: Vec<&str> = host.trim_end_matches('.').split('.').collect();
+    let label_ok = |l: &&str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if !labels.iter().all(label_ok) {
+        return Err("not a valid host name: letters, digits, - and dots, e.g. pool.example.com");
+    }
+    // The last part of a name is never only digits (that would be an
+    // address with a typo, like 192.0.2.10.5).
+    if labels
+        .last()
+        .is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("not a valid IP address: four numbers from 0 to 255, e.g. 192.0.2.10");
     }
     Ok(())
 }
@@ -293,6 +345,34 @@ mod tests {
         assert!(validate_pool_url("pool.example.com:notaport").is_err());
         assert!(validate_pool_url("stratum+tcp://:3333").is_err());
         assert!(validate_pool_url("").is_err());
+    }
+
+    #[test]
+    fn pool_hosts_are_names_or_addresses_never_a_port() {
+        for ok in [
+            "pool.example.com",
+            "solo.ckpool.org",
+            "poolbox",
+            "192.0.2.10",
+            "198.51.100.200",
+            "[2001:db8::7]",
+            "2001:db8::7",
+            "my-pool.example",
+        ] {
+            assert!(check_pool_host(ok).is_ok(), "{ok}");
+        }
+        let err = |h: &str| check_pool_host(h).unwrap_err();
+        assert!(err("3336").contains("not the port"));
+        assert!(err("192.0.2.10.8").contains("four numbers"));
+        assert!(err("192.0.2").contains("four numbers"));
+        assert!(err("192.0.2.300").contains("four numbers"));
+        assert!(err("pool..example").contains("host name"));
+        assert!(err("-pool.example").contains("host name"));
+        assert!(err("pool_example.com").contains("host name"));
+        assert!(err("[::zz]").contains("IPv6"));
+        assert!(err("").contains("no host"));
+        assert!(validate_pool_url("stratum+tcp://3336:3333").is_err());
+        assert!(validate_pool_url("stratum+tcp://192.0.2.18:3333").is_ok());
     }
 
     #[test]

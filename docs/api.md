@@ -127,6 +127,7 @@ Each NerdQX board has its own tuner. Manual `/tuning` (optionally with
 | Method | Path              | Description          |
 |--------|-------------------|----------------------|
 | GET    | `/sources`        | List job sources     |
+| GET    | `/lanes`          | Lanes in use, the fallback chain and what each step is doing, and where the boards are while on a fallback |
 | GET    | `/sources/{name}` | Single source detail |
 
 ### Health

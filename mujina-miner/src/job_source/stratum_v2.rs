@@ -92,6 +92,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
+/// After a refusal: long enough not to pester the pool, short enough to
+/// come back from a fallback soon after the pool is fixed.
+pub(crate) const REFUSED_RETRY: Duration = Duration::from_secs(300);
 const STABLE_CONNECTION_THRESHOLD: Duration = Duration::from_secs(60);
 /// Recycle the connection if the pool goes quiet this long. pool_sv2 pushes
 /// new templates far more often; this only catches a silently dead link.
@@ -120,11 +123,18 @@ pub struct StratumV2Source {
     command_rx: mpsc::Receiver<SourceCommand>,
     shutdown: CancellationToken,
     expected_hashrate: HashRate,
+    /// The pool record this source keeps (pool 1 or the backup pool).
+    stats: super::pool_stats::Pool,
 }
 
 enum Outcome {
     Shutdown,
-    Disconnected,
+    /// Connection lost or failed, and why.
+    Disconnected(String),
+    /// The pool turned Mujina away (its error code). Tried again after
+    /// [`REFUSED_RETRY`]: a fallback pool or node mines meanwhile, and
+    /// Mujina comes back when this pool takes it.
+    Refused(String),
     Fatal(anyhow::Error),
 }
 
@@ -203,7 +213,14 @@ impl StratumV2Source {
             command_rx,
             shutdown,
             expected_hashrate: HashRate::default(),
+            stats: Default::default(),
         })
+    }
+
+    /// Keep this source's record as `pool` (pool 1 or the backup pool).
+    pub fn with_stats(mut self, pool: super::pool_stats::Pool) -> Self {
+        self.stats = pool;
+        self
     }
 
     /// Display name: `host:port`.
@@ -224,7 +241,8 @@ impl StratumV2Source {
             ),
         }
         info!(pool = %self.url.endpoint(), "Waiting for hash threads before connecting");
-        super::pool_stats::init("Stratum V2", &self.config.url, &self.config.user_identity);
+        self.stats
+            .init("Stratum V2", &self.config.url, &self.config.user_identity);
 
         // Wait for a non-zero hashrate: the pool sizes the first share target
         // from the nominal hashrate we declare when opening the channel.
@@ -243,18 +261,31 @@ impl StratumV2Source {
         let mut delay = INITIAL_RECONNECT_DELAY;
         loop {
             info!(pool = %self.url.endpoint(), "Connecting to SV2 pool");
-            super::pool_stats::set_status("connecting");
+            self.stats.set_status("connecting");
             let started = Instant::now();
             match self.connect_and_run().await {
                 Outcome::Shutdown => return Ok(()),
+                Outcome::Refused(code) => {
+                    self.stats.refused(&code, REFUSED_RETRY);
+                    let (meaning, fix) =
+                        super::pool_stats::explain_refusal("Stratum V2", &code, &self.config.url);
+                    error!(pool = %self.url.endpoint(), code = %code, "Pool refused Mujina: {meaning} {fix} Trying again in 5 min.");
+                    let _ = self.event_tx.send(SourceEvent::ClearJobs).await;
+                    tokio::select! {
+                        _ = time::sleep(REFUSED_RETRY) => {}
+                        _ = self.shutdown.cancelled() => return Ok(()),
+                    }
+                    delay = INITIAL_RECONNECT_DELAY;
+                }
                 Outcome::Fatal(e) => {
                     error!(error = %e, "Fatal SV2 pool error, not reconnecting");
-                    super::pool_stats::disconnected(&format!("fatal, not reconnecting: {e}"));
+                    self.stats
+                        .disconnected(&format!("fatal, not reconnecting: {e}"));
                     let _ = self.event_tx.send(SourceEvent::ClearJobs).await;
                     return Err(e);
                 }
-                Outcome::Disconnected => {
-                    super::pool_stats::disconnected("connection lost");
+                Outcome::Disconnected(why) => {
+                    self.stats.disconnected(&why);
                     let _ = self.event_tx.send(SourceEvent::ClearJobs).await;
                     if started.elapsed() >= STABLE_CONNECTION_THRESHOLD {
                         delay = INITIAL_RECONNECT_DELAY;
@@ -277,22 +308,31 @@ impl StratumV2Source {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 warn!(error = %e, "TCP connect failed");
-                return Outcome::Disconnected;
+                return Outcome::Disconnected(super::pool_stats::why_connect_failed(
+                    &e.to_string(),
+                ));
             }
             Err(_) => {
                 warn!("TCP connect timed out");
-                return Outcome::Disconnected;
+                return Outcome::Disconnected(super::pool_stats::why_connect_failed("timed out"));
             }
         };
         let _ = tcp.set_nodelay(true);
-        let (reader, writer) =
-            match noise::connect(tcp, self.url.authority_pubkey, HANDSHAKE_TIMEOUT).await {
-                Ok(halves) => halves,
-                Err(e) => {
-                    error!(error = %e, "Noise handshake failed");
-                    return Outcome::Disconnected;
-                }
-            };
+        let (reader, writer) = match noise::connect(
+            tcp,
+            self.url.authority_pubkey,
+            HANDSHAKE_TIMEOUT,
+        )
+        .await
+        {
+            Ok(halves) => halves,
+            Err(e) => {
+                error!(error = %e, "Noise handshake failed");
+                return Outcome::Disconnected(
+                        "no Stratum V2 handshake: check that this is the pool's Stratum V2 port (not its V1 port) and that the authority key is right".into(),
+                    );
+            }
+        };
 
         // Reader in its own task: NoiseReader::read_message is not
         // cancellation safe, so it must never sit in a select! arm.
@@ -302,15 +342,17 @@ impl StratumV2Source {
         let mut session = match self.setup(writer, &mut msg_rx).await {
             Ok(s) => s,
             Err(SetupError::Fatal(e)) => return Outcome::Fatal(e),
+            Err(SetupError::Refused(code)) => return Outcome::Refused(code),
             Err(SetupError::Transient(e)) => {
                 warn!(error = %e, "SV2 setup failed");
-                return Outcome::Disconnected;
+                return Outcome::Disconnected(format!("setup failed: {e}"));
             }
         };
 
-        super::pool_stats::connected();
-        super::pool_stats::difficulty(session.target.difficulty_float());
-        super::pool_stats::subscribed(&session.extranonce_prefix, session.rollable);
+        self.stats.connected();
+        self.stats.difficulty(session.target.difficulty_float());
+        self.stats
+            .subscribed(&session.extranonce_prefix, session.rollable);
         let job_gap = time::sleep(MAX_JOB_GAP);
         tokio::pin!(job_gap);
         let mut hashrate_tick = time::interval(HASHRATE_UPDATE_INTERVAL);
@@ -336,28 +378,28 @@ impl StratumV2Source {
                     }
                     Some(Err(e)) => {
                         warn!(error = %e, "SV2 connection lost");
-                        break Outcome::Disconnected;
+                        break Outcome::Disconnected("connection lost".into());
                     }
-                    None => break Outcome::Disconnected,
+                    None => break Outcome::Disconnected("connection lost".into()),
                 },
 
                 Some(cmd) = self.command_rx.recv() => {
                     if let Err(e) = self.handle_command(&mut session, cmd).await {
                         warn!(error = %e, "Failed to send to pool");
-                        break Outcome::Disconnected;
+                        break Outcome::Disconnected("connection lost".into());
                     }
                 }
 
                 _ = hashrate_tick.tick() => {
                     if let Err(e) = self.maybe_update_hashrate(&mut session).await {
                         warn!(error = %e, "Failed to send UpdateChannel");
-                        break Outcome::Disconnected;
+                        break Outcome::Disconnected("connection lost".into());
                     }
                 }
 
                 _ = &mut job_gap => {
                     warn!(gap_secs = MAX_JOB_GAP.as_secs(), "No work from pool; recycling connection");
-                    break Outcome::Disconnected;
+                    break Outcome::Disconnected("connection lost".into());
                 }
             }
         };
@@ -405,10 +447,9 @@ impl StratumV2Source {
                 );
             }
             AnyMessageOwned::Common(CommonMessagesOwned::SetupConnectionError(e)) => {
-                return Err(SetupError::Fatal(anyhow!(
-                    "pool rejected SetupConnection: {}",
-                    String::from_utf8_lossy(e.error_code.as_bytes())
-                )));
+                return Err(SetupError::Refused(
+                    String::from_utf8_lossy(e.error_code.as_bytes()).into_owned(),
+                ));
             }
             other => {
                 return Err(SetupError::Transient(anyhow!(
@@ -438,9 +479,7 @@ impl StratumV2Source {
                     let target = Target::from_le_bytes(ok.target.to_array());
                     let rollable = ok.extranonce_size as usize;
                     if rollable == 0 {
-                        return Err(SetupError::Fatal(anyhow!(
-                            "pool granted no rollable extranonce; cannot mine an extended channel"
-                        )));
+                        return Err(SetupError::Refused("no-rollable-extranonce".into()));
                     }
                     info!(
                         channel_id = ok.channel_id,
@@ -467,10 +506,9 @@ impl StratumV2Source {
                     });
                 }
                 AnyMessageOwned::Mining(MiningOwned::OpenMiningChannelError(e)) => {
-                    return Err(SetupError::Fatal(anyhow!(
-                        "pool refused the channel: {} (check the user identity)",
-                        String::from_utf8_lossy(e.error_code.as_bytes())
-                    )));
+                    return Err(SetupError::Refused(
+                        String::from_utf8_lossy(e.error_code.as_bytes()).into_owned(),
+                    ));
                 }
                 other => debug!(message = %other, "Ignoring message before channel open"),
             }
@@ -540,7 +578,7 @@ impl StratumV2Source {
                         return None;
                     }
                     s.target = Target::from_le_bytes(t.maximum_target.to_array());
-                    super::pool_stats::difficulty(s.target.difficulty_float());
+                    self.stats.difficulty(s.target.difficulty_float());
                     info!(
                         difficulty = fmt_difficulty(s.target),
                         "Share target updated"
@@ -559,12 +597,13 @@ impl StratumV2Source {
                         info!("First share accepted by pool");
                     }
                     s.accepted += ok.new_submits_accepted_count as u64;
-                    super::pool_stats::accepted(ok.new_submits_accepted_count as u64, None);
+                    self.stats
+                        .accepted(ok.new_submits_accepted_count as u64, None);
                     debug!(accepted = s.accepted, "Shares accepted");
                 }
                 MiningOwned::SubmitSharesError(e) => {
                     s.rejected += 1;
-                    super::pool_stats::rejected(
+                    self.stats.rejected(
                         &String::from_utf8_lossy(e.error_code.as_bytes()),
                         None,
                         None,
@@ -580,14 +619,14 @@ impl StratumV2Source {
                 }
                 MiningOwned::CloseChannel(c) => {
                     warn!(reason = %String::from_utf8_lossy(c.reason_code.as_bytes()), "Pool closed the channel");
-                    return Some(Outcome::Disconnected);
+                    return Some(Outcome::Disconnected("connection lost".into()));
                 }
                 other => debug!(message = %other, "Ignoring mining message"),
             },
             AnyMessageOwned::Common(CommonMessagesOwned::Reconnect(_))
             | AnyMessageOwned::Common(CommonMessagesOwned::ChannelEndpointChanged(_)) => {
                 info!("Pool asked us to reconnect");
-                return Some(Outcome::Disconnected);
+                return Some(Outcome::Disconnected("connection lost".into()));
             }
             other => debug!(message = %other, "Ignoring message"),
         }
@@ -603,7 +642,7 @@ impl StratumV2Source {
         new_tip: bool,
     ) -> Option<Outcome> {
         let tip = s.tip.expect("issue() is only called with a known tip");
-        super::pool_stats::job(super::pool_stats::JobDetail {
+        self.stats.job(super::pool_stats::JobDetail {
             job_id: job.job_id.to_string(),
             clean: new_tip,
             prev_hash: Some(tip.prev_hash.to_string()),
@@ -647,7 +686,8 @@ impl StratumV2Source {
         match cmd {
             SourceCommand::SubmitShare(share) => {
                 let submit = build_submit(s, &share)?;
-                super::pool_stats::submitted(&submit.job_id.to_string(), submit.nonce);
+                self.stats
+                    .submitted(&submit.job_id.to_string(), submit.nonce);
                 debug!(
                     job_id = submit.job_id,
                     nonce = format!("{:08x}", submit.nonce),
@@ -696,6 +736,8 @@ impl StratumV2Source {
 
 enum SetupError {
     Fatal(anyhow::Error),
+    /// The pool's answer was no (its error code).
+    Refused(String),
     Transient(anyhow::Error),
 }
 

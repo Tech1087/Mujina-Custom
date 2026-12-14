@@ -40,6 +40,7 @@ pub fn routes() -> OpenApiRouter<SharedState> {
         .routes(routes!(get_nodes))
         .routes(routes!(get_bch))
         .routes(routes!(get_pool))
+        .routes(routes!(get_lanes))
         .routes(routes!(get_logging, patch_logging))
         .routes(routes!(get_sources))
         .routes(routes!(get_source))
@@ -640,6 +641,20 @@ async fn get_pool() -> Result<Json<crate::job_source::pool_stats::PoolStats>, St
     crate::job_source::pool_stats::snapshot()
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
+}
+
+/// The mining lanes: which are in use, the fallback chain and what each
+/// step is doing, and where the boards are when they are on a fallback.
+#[utoipa::path(
+    get,
+    path = "/lanes",
+    tag = "sources",
+    responses(
+        (status = OK, description = "Lanes and the fallback chain", body = crate::sources::LanesStatus),
+    ),
+)]
+async fn get_lanes() -> Json<crate::sources::LanesStatus> {
+    Json(crate::sources::status())
 }
 
 /// Bitcoin Cash mining status (Bitcoin Cash Node over RPC).

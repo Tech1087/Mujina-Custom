@@ -1,6 +1,7 @@
-//! What the pool connection is doing, for the web UI's pool page (the
-//! pool lane). Kept by whichever Stratum source runs
-//! (V1 or V2) and read by the API (`GET /api/v0/pool`).
+//! What the pool connections are doing, for the web UI's pool page. Kept
+//! by the Stratum sources (V1 or V2), one record per pool: [`Pool::MAIN`]
+//! (pool 1) and [`Pool::BACKUP`] (pool 2, the fallback pool). Read by the
+//! API (`GET /api/v0/pool`).
 //!
 //! Besides the counters it keeps short histories (shares with the pool's
 //! answer, jobs, difficulty changes, events) and decodes each job's
@@ -23,8 +24,46 @@ const KEEP_JOBS: usize = 25;
 const KEEP_DIFFS: usize = 20;
 const KEEP_EVENTS: usize = 50;
 
+/// Which pool a record is for: 1 (the pool) or 2 (the backup pool).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pool(u8);
+
+impl Pool {
+    pub const MAIN: Pool = Pool(1);
+    pub const BACKUP: Pool = Pool(2);
+    pub fn number(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for Pool {
+    fn default() -> Self {
+        Pool::MAIN
+    }
+}
+
+/// The pool turned Mujina away, and what that means.
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+pub struct Refusal {
+    /// Unix time of the refusal.
+    pub at: u64,
+    /// What the pool answered (an SV2 error code, or the V1 message).
+    pub code: String,
+    /// What it means.
+    pub meaning: String,
+    /// What to do about it.
+    pub fix: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, ToSchema)]
 pub struct PoolStats {
+    /// 1 = the pool, 2 = the backup pool.
+    pub slot: u8,
+    /// Boards are mining this pool now.
+    pub in_use: bool,
+    /// The pool refused Mujina at its last try (cleared by its first job).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Refusal>,
     /// "Stratum V1" or "Stratum V2".
     pub protocol: String,
     pub url: String,
@@ -95,6 +134,10 @@ pub struct PoolStats {
     pub difficulty_changes: Vec<DiffRecord>,
     /// Connections, drops, the pool's messages and reconnect requests.
     pub events: Vec<EventRecord>,
+    /// The backup pool (pool 2), when one is running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(no_recursion)]
+    pub backup: Option<Box<PoolStats>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, ToSchema)]
@@ -193,11 +236,12 @@ struct State {
     extranonce_len: usize,
 }
 
-static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+static MAIN: OnceLock<Mutex<State>> = OnceLock::new();
+static BACKUP: OnceLock<Mutex<State>> = OnceLock::new();
 
-fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE
-        .get_or_init(Default::default)
+fn state(pool: Pool) -> std::sync::MutexGuard<'static, State> {
+    let cell = if pool == Pool::BACKUP { &BACKUP } else { &MAIN };
+    cell.get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
@@ -249,238 +293,367 @@ impl State {
     }
 }
 
-/// Start (or restart) the record for a pool source.
-pub fn init(protocol: &str, url: &str, worker: &str) {
-    let coin = std::env::var("MUJINA_STRATUM_COIN")
-        .ok()
-        .map(|c| c.trim().to_ascii_lowercase())
-        .filter(|c| !c.is_empty())
-        .unwrap_or_else(|| "btc".into());
-    let mut s = state();
-    s.stats.protocol = protocol.into();
-    s.stats.url = url.into();
-    s.stats.worker = worker.into();
-    s.stats.coin = coin;
-    s.stats.status = "waiting for boards".into();
-}
-
-/// Which coin the pool mines (for the dashboard).
-pub fn set_coin(coin: &str) {
-    state().stats.coin = coin.to_ascii_lowercase();
-}
-
-/// Forget the pool record (pool mining was turned off).
-pub fn clear() {
-    *state() = State::default();
-}
-
-pub fn set_status(status: &str) {
-    state().stats.status = status.into();
-}
-
-/// Something worth listing on the Pool page (a message from the pool, a
-/// reconnect request, ...).
-pub fn event(text: &str) {
-    state().event(text.into());
-}
-
-pub fn connected() {
-    let mut s = state();
-    s.stats.connected = true;
-    s.stats.connects += 1;
-    s.stats.connected_since = Some(unix_now());
-    s.stats.status = "connected, waiting for work".into();
-    let url = s.stats.url.clone();
-    s.event(format!("connected to {url}"));
-}
-
-pub fn disconnected(why: &str) {
-    let mut s = state();
-    if s.stats.connected {
-        s.stats.disconnects += 1;
+impl Pool {
+    /// Start (or restart) the record for a pool source.
+    pub fn init(self, protocol: &str, url: &str, worker: &str) {
+        let mut s = state(self);
+        s.stats.slot = self.0;
+        s.stats.protocol = protocol.into();
+        s.stats.url = url.into();
+        s.stats.worker = worker.into();
+        if s.stats.coin.is_empty() {
+            s.stats.coin = "btc".into();
+        }
+        s.stats.status = "waiting for boards".into();
     }
-    s.stats.connected = false;
-    s.stats.connected_since = None;
-    s.stats.last_disconnect = Some(why.into());
-    s.stats.status = format!("disconnected: {why}");
-    for (_, r) in s.shares.iter_mut().filter(|(_, r)| r.result == "pending") {
-        r.result = "unanswered".into();
-        r.reason = Some("connection closed".into());
+
+    /// The pool turned Mujina away (`code`: what it answered). Shown on
+    /// the Pool page and in Settings until the pool sends a job.
+    pub fn refused(self, code: &str, retry_in: Duration) {
+        let mut s = state(self);
+        let (meaning, fix) = explain_refusal(&s.stats.protocol, code, &s.stats.url);
+        s.stats.connected = false;
+        s.stats.connected_since = None;
+        s.stats.status = format!(
+            "refused by the pool: {meaning} Trying again in {} min.",
+            retry_in.as_secs().div_ceil(60)
+        );
+        s.event(format!("refused by the pool ({code}): {meaning}"));
+        s.stats.refused = Some(Refusal {
+            at: unix_now(),
+            code: code.into(),
+            meaning,
+            fix,
+        });
     }
-    s.event(format!("disconnected: {why}"));
-}
 
-pub fn subscribed(extranonce1: &[u8], extranonce2_size: usize) {
-    let mut s = state();
-    s.stats.extranonce1 = Some(hex::encode(extranonce1));
-    s.stats.extranonce2_size = Some(extranonce2_size);
-    s.extranonce_len = extranonce1.len() + extranonce2_size;
-    s.event(format!(
-        "subscribed: extranonce {} + {extranonce2_size} bytes",
-        hex::encode(extranonce1)
-    ));
-}
+    /// Which coin the pool mines (for the dashboard).
+    pub fn set_coin(self, coin: &str) {
+        state(self).stats.coin = coin.to_ascii_lowercase();
+    }
 
-pub fn version_mask(mask: Option<u32>) {
-    let mut s = state();
-    let text = mask.map(|m| format!("{m:#010x}"));
-    if s.stats.version_mask != text {
-        let line = match &text {
-            Some(m) => format!("version rolling allowed: mask {m}"),
-            None => "no version rolling".into(),
+    /// Forget the pool record (pool mining was turned off).
+    pub fn clear(self) {
+        *state(self) = State::default();
+    }
+
+    pub fn set_status(self, status: &str) {
+        state(self).stats.status = status.into();
+    }
+
+    /// Something worth listing on the Pool page (a message from the pool, a
+    /// reconnect request, ...).
+    pub fn event(self, text: &str) {
+        state(self).event(text.into());
+    }
+
+    pub fn connected(self) {
+        let mut s = state(self);
+        s.stats.connected = true;
+        s.stats.connects += 1;
+        s.stats.connected_since = Some(unix_now());
+        s.stats.status = "connected, waiting for work".into();
+        let url = s.stats.url.clone();
+        s.event(format!("connected to {url}"));
+    }
+
+    pub fn disconnected(self, why: &str) {
+        let mut s = state(self);
+        if s.stats.connected {
+            s.stats.disconnects += 1;
+        }
+        s.stats.connected = false;
+        s.stats.connected_since = None;
+        s.stats.last_disconnect = Some(why.into());
+        s.stats.status = format!("disconnected: {why}");
+        for (_, r) in s.shares.iter_mut().filter(|(_, r)| r.result == "pending") {
+            r.result = "unanswered".into();
+            r.reason = Some("connection closed".into());
+        }
+        s.event(format!("disconnected: {why}"));
+    }
+
+    pub fn subscribed(self, extranonce1: &[u8], extranonce2_size: usize) {
+        let mut s = state(self);
+        s.stats.extranonce1 = Some(hex::encode(extranonce1));
+        s.stats.extranonce2_size = Some(extranonce2_size);
+        s.extranonce_len = extranonce1.len() + extranonce2_size;
+        s.event(format!(
+            "subscribed: extranonce {} + {extranonce2_size} bytes",
+            hex::encode(extranonce1)
+        ));
+    }
+
+    pub fn version_mask(self, mask: Option<u32>) {
+        let mut s = state(self);
+        let text = mask.map(|m| format!("{m:#010x}"));
+        if s.stats.version_mask != text {
+            let line = match &text {
+                Some(m) => format!("version rolling allowed: mask {m}"),
+                None => "no version rolling".into(),
+            };
+            s.event(line);
+        }
+        s.stats.version_mask = text;
+    }
+
+    pub fn difficulty(self, diff: f64) {
+        let mut s = state(self);
+        if s.stats.difficulty != Some(diff) {
+            push(
+                &mut s.diffs,
+                DiffRecord {
+                    at: unix_now(),
+                    difficulty: diff,
+                },
+                KEEP_DIFFS,
+            );
+        }
+        s.stats.difficulty = Some(diff);
+    }
+
+    /// A job from the pool.
+    pub fn job(self, d: JobDetail<'_>) {
+        let mut s = state(self);
+        s.stats.jobs += 1;
+        if d.clean {
+            s.stats.clean_jobs += 1;
+        }
+        s.stats.last_job_at = Some(unix_now());
+        s.stats.refused = None;
+        if s.stats.connected {
+            s.stats.status = "mining".into();
+        }
+        let coin = s.stats.coin.clone();
+        let cb = decode_coinbase(d.coinbase1, d.coinbase2, s.extranonce_len, &coin);
+        let height = bip34_height(d.coinbase1);
+        let new_height = height.is_some() && height != s.stats.block_height;
+        if let Some(h) = height {
+            s.stats.block_height = Some(h);
+        }
+        let info = JobInfo {
+            at: unix_now(),
+            job_id: d.job_id,
+            clean: d.clean,
+            height,
+            prev_hash: d.prev_hash,
+            version: format!("{:08x}", d.version),
+            nbits: d.nbits.map(|n| format!("{n:08x}")),
+            network_difficulty: d.nbits.map(|n| {
+                bitcoin::Target::from_compact(bitcoin::CompactTarget::from_consensus(n))
+                    .difficulty_float()
+            }),
+            ntime: d.ntime,
+            merkle_branches: d.merkle_branches,
+            tag: cb.as_ref().and_then(|c| c.tag.clone()),
+            coinbase_value: cb.as_ref().map(|c| c.outputs.iter().map(|o| o.sats).sum()),
+            outputs: cb.map(|c| c.outputs).unwrap_or_default(),
         };
-        s.event(line);
+        if let Some(you) = payout_of(&s.stats.worker) {
+            let paid = info.outputs.iter().any(|o| {
+                o.address
+                    .as_deref()
+                    .is_some_and(|a| strip(a).eq_ignore_ascii_case(strip(&you)))
+            });
+            s.stats.pays_you = (!info.outputs.is_empty()).then_some(paid);
+        }
+        if new_height && let Some(h) = height {
+            s.event(format!("new block: the pool now builds {h}"));
+        }
+        let mut kept = info.clone();
+        kept.outputs.clear();
+        push(&mut s.jobs, kept, KEEP_JOBS);
+        s.stats.current_job = Some(info);
     }
-    s.stats.version_mask = text;
-}
 
-pub fn difficulty(diff: f64) {
-    let mut s = state();
-    if s.stats.difficulty != Some(diff) {
+    /// The pool's block height from a new prev hash (V2 names it there).
+    pub fn block_height(self, height: u64) {
+        state(self).stats.block_height = Some(height);
+    }
+
+    pub fn submitted(self, job_id: &str, nonce: u32) {
+        let mut s = state(self);
+        s.stats.submitted += 1;
+        let now = Instant::now();
+        let mut lost = 0;
+        for (at, r) in s.shares.iter_mut() {
+            if r.result == "pending" && now.duration_since(*at) > SUBMIT_TIMEOUT {
+                r.result = "unanswered".into();
+                lost += 1;
+            }
+        }
+        s.stats.unanswered += lost;
+        let difficulty = s.stats.difficulty;
         push(
-            &mut s.diffs,
-            DiffRecord {
-                at: unix_now(),
-                difficulty: diff,
-            },
-            KEEP_DIFFS,
+            &mut s.shares,
+            (
+                now,
+                ShareRecord {
+                    at: unix_now(),
+                    job_id: job_id.into(),
+                    nonce: format!("{nonce:08x}"),
+                    result: "pending".into(),
+                    reason: None,
+                    rtt_ms: None,
+                    difficulty,
+                },
+            ),
+            KEEP_SHARES,
         );
     }
-    s.stats.difficulty = Some(diff);
-}
 
-/// A job from the pool.
-pub fn job(d: JobDetail<'_>) {
-    let mut s = state();
-    s.stats.jobs += 1;
-    if d.clean {
-        s.stats.clean_jobs += 1;
-    }
-    s.stats.last_job_at = Some(unix_now());
-    if s.stats.connected {
-        s.stats.status = "mining".into();
-    }
-    let coin = s.stats.coin.clone();
-    let cb = decode_coinbase(d.coinbase1, d.coinbase2, s.extranonce_len, &coin);
-    let height = bip34_height(d.coinbase1);
-    let new_height = height.is_some() && height != s.stats.block_height;
-    if let Some(h) = height {
-        s.stats.block_height = Some(h);
-    }
-    let info = JobInfo {
-        at: unix_now(),
-        job_id: d.job_id,
-        clean: d.clean,
-        height,
-        prev_hash: d.prev_hash,
-        version: format!("{:08x}", d.version),
-        nbits: d.nbits.map(|n| format!("{n:08x}")),
-        network_difficulty: d.nbits.map(|n| {
-            bitcoin::Target::from_compact(bitcoin::CompactTarget::from_consensus(n))
-                .difficulty_float()
-        }),
-        ntime: d.ntime,
-        merkle_branches: d.merkle_branches,
-        tag: cb.as_ref().and_then(|c| c.tag.clone()),
-        coinbase_value: cb.as_ref().map(|c| c.outputs.iter().map(|o| o.sats).sum()),
-        outputs: cb.map(|c| c.outputs).unwrap_or_default(),
-    };
-    if let Some(you) = payout_of(&s.stats.worker) {
-        let paid = info.outputs.iter().any(|o| {
-            o.address
-                .as_deref()
-                .is_some_and(|a| strip(a).eq_ignore_ascii_case(strip(&you)))
-        });
-        s.stats.pays_you = (!info.outputs.is_empty()).then_some(paid);
-    }
-    if new_height && let Some(h) = height {
-        s.event(format!("new block: the pool now builds {h}"));
-    }
-    let mut kept = info.clone();
-    kept.outputs.clear();
-    push(&mut s.jobs, kept, KEEP_JOBS);
-    s.stats.current_job = Some(info);
-}
-
-/// The pool's block height from a new prev hash (V2 names it there).
-pub fn block_height(height: u64) {
-    state().stats.block_height = Some(height);
-}
-
-pub fn submitted(job_id: &str, nonce: u32) {
-    let mut s = state();
-    s.stats.submitted += 1;
-    let now = Instant::now();
-    let mut lost = 0;
-    for (at, r) in s.shares.iter_mut() {
-        if r.result == "pending" && now.duration_since(*at) > SUBMIT_TIMEOUT {
-            r.result = "unanswered".into();
-            lost += 1;
+    /// `count` shares accepted (V2 acknowledges several at once); `key` when
+    /// the answer names the submit.
+    pub fn accepted(self, count: u64, key: Option<(&str, u32)>) {
+        let mut s = state(self);
+        for _ in 0..count.max(1).min(KEEP_SHARES as u64) {
+            let Some(i) = s.answer(key.map(|k| k.0), key.map(|k| k.1)) else {
+                break;
+            };
+            let sent = s.shares[i].0;
+            s.rtt(sent);
+            let ms = s.stats.submit_rtt_ms;
+            let r = &mut s.shares[i].1;
+            r.result = "accepted".into();
+            r.rtt_ms = ms;
         }
+        let diff = s.stats.difficulty.unwrap_or(0.0);
+        let now = Instant::now();
+        s.stats.accepted += count;
+        s.stats.accepted_difficulty += diff * count as f64;
+        s.stats.last_accepted_at = Some(unix_now());
+        s.window.push_back((now, diff * count as f64));
     }
-    s.stats.unanswered += lost;
-    let difficulty = s.stats.difficulty;
-    push(
-        &mut s.shares,
-        (
-            now,
-            ShareRecord {
-                at: unix_now(),
-                job_id: job_id.into(),
-                nonce: format!("{nonce:08x}"),
-                result: "pending".into(),
-                reason: None,
-                rtt_ms: None,
-                difficulty,
+
+    /// A rejected share; `job_id` / `nonce` when the answer names them.
+    pub fn rejected(self, reason: &str, job_id: Option<&str>, nonce: Option<u32>) {
+        let mut s = state(self);
+        if let Some(i) = s.answer(job_id, nonce) {
+            let sent = s.shares[i].0;
+            s.rtt(sent);
+            let ms = s.stats.submit_rtt_ms;
+            let r = &mut s.shares[i].1;
+            r.result = "rejected".into();
+            r.reason = Some(reason.into());
+            r.rtt_ms = ms;
+        }
+        s.stats.rejected += 1;
+        s.stats.last_reject = Some(reason.into());
+        s.stats.last_reject_at = Some(unix_now());
+    }
+}
+
+/// The pool's record, with the backup pool's inside it. `None` unless a
+/// pool source runs.
+pub fn snapshot() -> Option<PoolStats> {
+    let main = one(Pool::MAIN);
+    let backup = one(Pool::BACKUP);
+    match (main, backup) {
+        (Some(mut m), b) => {
+            m.backup = b.map(Box::new);
+            Some(m)
+        }
+        (None, b) => b,
+    }
+}
+
+/// Whether boards mine each pool now (from the scheduler).
+pub fn set_in_use(main: bool, backup: bool) {
+    state(Pool::MAIN).stats.in_use = main;
+    state(Pool::BACKUP).stats.in_use = backup;
+}
+
+/// What a refusal means and what to do, in plain words. `code` is what the
+/// pool answered: an SV2 error code, or a V1 pool's message.
+pub fn explain_refusal(protocol: &str, code: &str, url: &str) -> (String, String) {
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if protocol.contains("V1") {
+        return (
+            format!("the pool refused the user and password (\"{code}\")."),
+            "Check the user (your pool account, or for solo pools your payout address) and the password (most pools take x).".into(),
+        );
+    }
+    let (meaning, fix): (&str, String) = match code {
+        "unsupported-protocol" => (
+            "this port doesn't take miners: it speaks another part of Stratum V2 (job declaration or template distribution).",
+            if host.contains("ckpool") {
+                "Use the pool's Stratum V2 mining port: on ckpool, port 3336.".into()
+            } else {
+                "Use the pool's Stratum V2 mining port (see the pool's instructions).".into()
             },
         ),
-        KEEP_SHARES,
-    );
+        "protocol-version-mismatch" => (
+            "the pool speaks another version of Stratum V2.",
+            "Check the pool's Stratum V2 address, or use its Stratum V1 port.".into(),
+        ),
+        "unsupported-feature-flags" => (
+            "the pool wants a way of mining Mujina doesn't offer (Mujina opens extended mining channels, without job declaration).",
+            "Use the pool's standard mining port.".into(),
+        ),
+        "unknown-user" => (
+            "the pool doesn't accept this user.",
+            "Check the user: your pool account, or for solo pools your payout address (with .worker if the pool wants one).".into(),
+        ),
+        "max-target-out-of-range" => (
+            "the pool couldn't set a share difficulty for this hashrate.",
+            "Usually passes; if it stays, the pool may not take miners this small.".into(),
+        ),
+        "no-rollable-extranonce" => (
+            "the pool gave the channel no extranonce to roll, which Mujina needs.",
+            "Use another port or pool.".into(),
+        ),
+        _ => (
+            "the pool refused the connection.",
+            "Check the host, port, authority key and user.".into(),
+        ),
+    };
+    let meaning = if matches!(
+        code,
+        "unsupported-protocol"
+            | "protocol-version-mismatch"
+            | "unsupported-feature-flags"
+            | "unknown-user"
+            | "max-target-out-of-range"
+            | "no-rollable-extranonce"
+    ) {
+        meaning.to_string()
+    } else {
+        format!("the pool refused the connection (\"{code}\").")
+    };
+    (meaning, fix)
 }
 
-/// `count` shares accepted (V2 acknowledges several at once); `key` when
-/// the answer names the submit.
-pub fn accepted(count: u64, key: Option<(&str, u32)>) {
-    let mut s = state();
-    for _ in 0..count.max(1).min(KEEP_SHARES as u64) {
-        let Some(i) = s.answer(key.map(|k| k.0), key.map(|k| k.1)) else {
-            break;
-        };
-        let sent = s.shares[i].0;
-        s.rtt(sent);
-        let ms = s.stats.submit_rtt_ms;
-        let r = &mut s.shares[i].1;
-        r.result = "accepted".into();
-        r.rtt_ms = ms;
+/// A failed connection in plain words (for the Pool page's status).
+pub fn why_connect_failed(error: &str) -> String {
+    let e = error.to_ascii_lowercase();
+    if e.contains("lookup")
+        || e.contains("not known")
+        || e.contains("resolve")
+        || e.contains("no address")
+    {
+        format!("the pool's host name doesn't resolve: check the host ({error})")
+    } else if e.contains("refused") {
+        format!("nothing answers on this port: check the port ({error})")
+    } else if e.contains("timed out") || e.contains("timeout") {
+        format!(
+            "no answer from the pool's address: check the host and port, and this machine's internet ({error})"
+        )
+    } else if e.contains("unreachable") {
+        format!("the pool's address can't be reached from here ({error})")
+    } else {
+        error.to_string()
     }
-    let diff = s.stats.difficulty.unwrap_or(0.0);
-    let now = Instant::now();
-    s.stats.accepted += count;
-    s.stats.accepted_difficulty += diff * count as f64;
-    s.stats.last_accepted_at = Some(unix_now());
-    s.window.push_back((now, diff * count as f64));
 }
 
-/// A rejected share; `job_id` / `nonce` when the answer names them.
-pub fn rejected(reason: &str, job_id: Option<&str>, nonce: Option<u32>) {
-    let mut s = state();
-    if let Some(i) = s.answer(job_id, nonce) {
-        let sent = s.shares[i].0;
-        s.rtt(sent);
-        let ms = s.stats.submit_rtt_ms;
-        let r = &mut s.shares[i].1;
-        r.result = "rejected".into();
-        r.reason = Some(reason.into());
-        r.rtt_ms = ms;
-    }
-    s.stats.rejected += 1;
-    s.stats.last_reject = Some(reason.into());
-    s.stats.last_reject_at = Some(unix_now());
-}
-
-/// `None` unless a pool source runs.
-pub fn snapshot() -> Option<PoolStats> {
-    let mut s = state();
+fn one(pool: Pool) -> Option<PoolStats> {
+    let mut s = state(pool);
     if s.stats.protocol.is_empty() {
         return None;
     }
@@ -730,6 +903,63 @@ mod tests {
         }
         cb2.extend([0; 4]);
         (cb1, cb2)
+    }
+
+    #[test]
+    fn refusals_say_what_they_mean() {
+        let (m, f) = explain_refusal(
+            "Stratum V2",
+            "unsupported-protocol",
+            "stratum2+tcp://stratum.ckpool.org:3337/key",
+        );
+        assert!(m.contains("doesn't take miners"));
+        assert!(f.contains("3336"));
+        let (_, f) = explain_refusal(
+            "Stratum V2",
+            "unsupported-protocol",
+            "stratum2+tcp://pool.example:3337/k",
+        );
+        assert!(f.contains("mining port") && !f.contains("3336"));
+        let (m, f) = explain_refusal(
+            "Stratum V1",
+            "Unauthorized worker",
+            "stratum+tcp://pool.example:3333",
+        );
+        assert!(m.contains("Unauthorized worker") && f.contains("password"));
+        let (m, _) = explain_refusal(
+            "Stratum V2",
+            "something-new",
+            "stratum2+tcp://pool.example:1/k",
+        );
+        assert!(m.contains("something-new"));
+    }
+
+    #[test]
+    fn the_backup_pool_keeps_its_own_record_and_a_job_clears_a_refusal() {
+        // Only the backup record: other tests run pool sources, which use
+        // the main one.
+        Pool::BACKUP.clear();
+        assert!(one(Pool::BACKUP).is_none());
+        Pool::BACKUP.init("Stratum V1", "stratum+tcp://backup.example:3333", "someone");
+        Pool::BACKUP.refused("Unauthorized worker", Duration::from_secs(300));
+        let b = one(Pool::BACKUP).unwrap();
+        assert_eq!(b.slot, 2);
+        assert!(b.status.contains("Trying again in 5 min"));
+        assert!(b.refused.is_some());
+        let (cb1, cb2) = split_coinbase(800_000, "t", &[(1, vec![0x6a])]);
+        Pool::BACKUP.job(JobDetail {
+            job_id: "1".into(),
+            clean: true,
+            prev_hash: None,
+            version: 0x2000_0000,
+            nbits: None,
+            ntime: None,
+            merkle_branches: 0,
+            coinbase1: &cb1,
+            coinbase2: &cb2,
+        });
+        assert!(one(Pool::BACKUP).unwrap().refused.is_none());
+        Pool::BACKUP.clear();
     }
 
     #[test]

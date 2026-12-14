@@ -713,17 +713,25 @@ impl MinerPoller {
         if pool.is_null() {
             return Value::Null;
         }
-        let mut out = pool.clone();
+        let derive = |p: &Value| {
+            let mut out = p.clone();
+            let (acc, rej) = (
+                f(&p["accepted"]).unwrap_or(0.0),
+                f(&p["rejected"]).unwrap_or(0.0),
+            );
+            out["reject_pct"] = json!((acc + rej > 0.0).then(|| rej / (acc + rej) * 100.0));
+            out["job_age_s"] = json!(f(&p["last_job_at"]).map(|l| (now() - l).max(0.0) as i64));
+            out["connected_s"] =
+                json!(f(&p["connected_since"]).map(|l| (now() - l).max(0.0) as i64));
+            out
+        };
+        let mut out = derive(pool);
         out["shares_per_min"] = json!(self.pool_rate.per_min());
         out["hashrate_hs"] = json!(hs);
-        let (acc, rej) = (
-            f(&pool["accepted"]).unwrap_or(0.0),
-            f(&pool["rejected"]).unwrap_or(0.0),
-        );
-        out["reject_pct"] = json!((acc + rej > 0.0).then(|| rej / (acc + rej) * 100.0));
-        out["job_age_s"] = json!(f(&pool["last_job_at"]).map(|l| (now() - l).max(0.0) as i64));
-        out["connected_s"] =
-            json!(f(&pool["connected_since"]).map(|l| (now() - l).max(0.0) as i64));
+        if !pool["backup"].is_null() {
+            out["backup"] = derive(&pool["backup"]);
+            out["backup"]["hashrate_hs"] = json!(hs);
+        }
         out
     }
 

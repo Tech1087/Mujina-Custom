@@ -373,7 +373,7 @@ function renderDash() {
   const spt = pool ? null : busy.length ? busy.reduce((a, [, c]) => a + (c.shares_per_min_target || 0), 0) : m.node?.shares_per_min_target;
   const spOn = busy.length === 1 ? ' · ' + busy[0][0] : busy.length > 1 ? ' · BTC + BCH' : '';
   const asics = boards.flatMap(b => (b.asics || []).map(a => ({ ...a, board: b.name })));
-  let html = '<div class="hud"><div class="side">';
+  let html = fallbackNote() + '<div class="hud"><div class="side">';
   html += ring({ frac: m.efficiency_jth ? Math.min(1, 15 / m.efficiency_jth) : 0, value: num(m.efficiency_jth, 1), unit: 'J/TH', label: 'Efficiency', color: C.teal, sub: '' });
   html += ring({ frac: m.power_w ? m.power_w / Math.max(1, boards.reduce((a, b) => a + (b.tuner?.limits?.max_power_w || 240), 0)) : 0, value: num(m.power_w, 0), unit: 'W in', label: 'Power', color: C.teal, sub: nz(m.core_power_w) ? `${num(m.core_power_w, 0)} W core` : '' });
   html += `</div><div class="reactor-wrap">${reactor({ hs: h10, exp, w, asics, lim: lim || 70 })}</div><div class="side">`;
@@ -522,15 +522,21 @@ document.addEventListener('click', e => {
 const shortHash = h => h ? `<span class="mono small" title="${esc(h)}">${esc(h.slice(0, 12))}…${esc(h.slice(-8))}</span>` : '—';
 function resultBadge(r) { return badge(r.result, { accepted: 'ok', rejected: 'bad', unanswered: 'warn', pending: '' }[r.result] || ''); }
 
+let POOLSEL = 0;
 function renderPool() {
-  const el = $('page-pool'), m = D.mujina || {}, p = lanesOf().includes('pool') ? m.pool : null;
-  if (!p) { el.innerHTML = '<div class="panel empty"><h3>Not mining to a pool</h3>Set one up in <a href="#settings">Settings → Mining source</a>.</div>'; return; }
+  const el = $('page-pool'), m = D.mujina || {}, top = m.pool;
+  if (!top) { el.innerHTML = '<div class="panel empty"><h3>Not mining to a pool</h3>Set one up in <a href="#settings">Settings → Mining source</a>.</div>'; return; }
+  // Pool 1 and, when it runs, the backup pool: the one boards mine shown first.
+  const pools = [top, top.backup].filter(Boolean);
+  const p = pools.find(x => x.slot === POOLSEL) || pools.find(x => x.in_use) || pools[0];
+  const pick = pools.length > 1 ? `<div class="seg" id="poolPick">${pools.map(x => `<button data-v="${x.slot}" class="${x === p ? 'on' : ''}">${x.slot === 2 ? 'Pool 2 (backup)' : 'Pool 1'}${x.in_use ? ' · in use' : ''}</button>`).join('')}</div>` : '';
+  const refused = p.refused ? `<div class="callout bad" style="margin-bottom:12px"><b>The pool refused Mujina</b> <span class="faint small">${ago(p.refused.at)} · it answered “${esc(p.refused.code)}”</span><br>${esc(cap(p.refused.meaning))}<br><b>What to do:</b> ${esc(p.refused.fix)} <a href="#settings">Settings → Mining source</a>. Mujina tries again every 5 minutes${D.lanes?.fallback?.length ? ', and mines the fallback meanwhile' : ''}.</div>` : '';
   const st = p.status === 'mining' ? badge('mining', 'ok') : p.connected || p.status === 'waiting for boards' ? badge(p.status, 'warn') : badge(p.status || 'down', 'bad');
   const credit = p.hashrate_hs > 0 && p.accepted_hashrate > 0 ? p.accepted_hashrate / p.hashrate_hs * 100 : null;
   const coin = (p.coin || 'btc').toUpperCase(), j = p.current_job || {}, node = p.coin === 'bch' ? D.bch_node : D.core;
   const nodeH = node?.up ? node.blockchain?.blocks : null, total = j.coinbase_value || 0;
   const you = (p.worker || '').split(/[.+]/)[0].replace(/^bitcoincash:/, '').toLowerCase();
-  let h = `<div class="panel"><div class="ph"><h2>Pool · ${esc(p.protocol)}</h2>${st}<span class="muted small mono">${esc(p.url)}</span><a class="right small" href="#settings">Change in Settings →</a></div><div class="kv k5">
+  let h = fallbackNote() + refused + (pick ? `<div class="bar" style="margin-bottom:10px">${pick}</div>` : '') + `<div class="panel"><div class="ph"><h2>${p.slot === 2 ? 'Pool 2 (backup)' : pools.length > 1 ? 'Pool 1' : 'Pool'} · ${esc(p.protocol)}</h2>${st}${p.in_use ? '' : badge(lanesOf().includes('pool') && p.slot === 1 ? 'no boards' : 'standing by')}<span class="muted small mono">${esc(p.url)}</span><a class="right small" href="#settings">Change in Settings →</a></div><div class="kv k5">
     ${tile('Connection', p.connected ? dur(p.connected_s) : '—', `${num(p.connects)} connects · ${num(p.disconnects)} drops`)}
     ${workerTile(p.worker, coin)}
     ${tile('Pool difficulty', si(p.difficulty), `${num((p.difficulty_changes || []).length)} changes`)}
@@ -575,7 +581,9 @@ function renderPool() {
   const kept = {}; for (const f of el.querySelectorAll('.feed[id]')) kept[f.id] = f.scrollTop;
   el.innerHTML = h;
   for (const id in kept) if ($(id)) $(id).scrollTop = kept[id];
+  if ($('poolPick')) $('poolPick').onclick = e => { if (e.target.dataset.v) { POOLSEL = +e.target.dataset.v; renderPool(); } };
 }
+const cap = t => { t = String(t || ''); return t.charAt(0).toUpperCase() + t.slice(1); };
 
 // a duration in ms: µs under a millisecond
 function msu(ms, d = 1) {
@@ -750,8 +758,11 @@ function asicTile(a, t) {
 
 /* chain assignment (BCH on): moves the board now (no restart), and saves
    MUJINA_BOARD_CHAINS in mujina.env for the next start */
-const laneName = l => ({ pool: 'Pool', btc: 'BTC', bch: 'BCH' }[l] || String(l || '').toUpperCase());
-const laneCls = l => l === 'bch' ? 'teal' : l === 'pool' ? '' : 'amber';
+const laneName = l => ({ pool: 'Pool', pool2: 'Pool 2', btc: 'BTC', bch: 'BCH' }[l] || String(l || '').toUpperCase());
+const laneCls = l => l === 'bch' ? 'teal' : l === 'pool' || l === 'pool2' ? '' : 'amber';
+// The fallback chain's lanes in words, and the note when boards are on one.
+const laneWords = l => ({ pool: 'Pool', pool2: 'Backup pool', btc: 'Bitcoin Core', bch: 'Bitcoin Cash Node' }[l] || l);
+const fallbackNote = () => D.lanes?.fallback_note ? `<div class="callout" style="margin-bottom:12px"><b>Fallback:</b> ${esc(D.lanes.fallback_note)}</div>` : '';
 // The board -> lane rules now, as a map.
 function boardRules() {
   const out = {};
@@ -1515,7 +1526,7 @@ async function renderSettings(rebuild) {
     else {
       // the tuner is set per board (Boards -> Tuner & settings); the mining
       // source has its own panel above
-      const HIDE = new Set(['MUJINA_LOG', 'MUJINA_TUNER_MODE', 'MUJINA_FAN_TARGET_C', 'MUJINA_THERMAL_TUNE', 'MUJINA_THERMAL_TARGET_C', 'MUJINA_LANES', 'MUJINA_DEFAULT_LANE', 'MUJINA_BOARD_CHAINS', 'MUJINA_STRATUM_URL', 'MUJINA_STRATUM_USER', 'MUJINA_STRATUM_PASS', 'MUJINA_STRATUM_COIN']);
+      const HIDE = new Set(['MUJINA_LOG', 'MUJINA_TUNER_MODE', 'MUJINA_FAN_TARGET_C', 'MUJINA_THERMAL_TUNE', 'MUJINA_THERMAL_TARGET_C', 'MUJINA_LANES', 'MUJINA_DEFAULT_LANE', 'MUJINA_BOARD_CHAINS', 'MUJINA_STRATUM_URL', 'MUJINA_STRATUM_USER', 'MUJINA_STRATUM_PASS', 'MUJINA_STRATUM_COIN', 'MUJINA_STRATUM2_URL', 'MUJINA_STRATUM2_USER', 'MUJINA_STRATUM2_PASS', 'MUJINA_STRATUM2_COIN', 'MUJINA_FALLBACK']);
       const HELP = {
         MUJINA_IPC_SHARES_PER_MINUTE: ['Shares per minute', 'Share-difficulty target for the BTC boards. Stats only: blocks are caught at any share difficulty'],
         MUJINA_IPC_FEE_THRESHOLD: ['Fee threshold', 'Ask Core for a fresher template when the fees gain this many sats'],
@@ -1607,20 +1618,49 @@ function liveSettings() {
 // tested first, and every failing line says how to fix it.
 let SCAN = null, LINKF = null, POOLF = null, TESTR = null;
 
+// The fallback chain's step for a lane, when it is one.
+const fbOf = lane => (D.lanes?.fallback || []).find(f => f.lane === lane);
+const fbBadge = f => !f ? '' : f.state === 'in use' ? badge(`fallback · in use, ${f.boards} board${f.boards === 1 ? '' : 's'}`, 'warn')
+  : f.state.startsWith('could not') ? badge('fallback · could not start', 'bad') : badge('fallback · ' + f.state);
+
 function miningSourceHtml(E, st) {
   const L = lanesOf(), lp = D.lanes?.problems || {};
-  const card = (lane, title, sub) => {
-    const on = L.includes(lane), prob = lp[lane];
-    const b = on ? badge('running', 'ok') : prob ? badge('not running', 'bad') : badge('off');
+  const card = (lane, title, sub, extra = '') => {
+    const on = L.includes(lane), prob = lp[lane], fb = fbOf(lane);
+    const b = on ? badge('in use', 'ok') : fb ? fbBadge(fb) : prob ? badge('not running', 'bad') : badge('off');
+    const buttons = on ? `<button class="btn sm" data-setup="${lane}">Change</button><button class="btn sm" data-off="${lane}">Turn off</button>`
+      : fb ? `<button class="btn sm" data-setup="${lane}">Change</button><button class="btn sm" data-use="${lane}">Mine to it now</button>`
+      : `<button class="btn sm" data-setup="${lane}">Set up</button>`;
     return `<div class="lanecard" data-lane="${lane}"><div class="ph"><h3>${title}</h3>${b}</div><div class="small muted" id="ln-${lane}">${sub}</div>
-      ${prob ? `<p class="msg err small">${esc(prob)}</p>` : ''}
-      <div class="bar"><button class="btn sm" data-setup="${lane}">${on ? 'Change' : 'Set up'}</button>${on ? `<button class="btn sm" data-off="${lane}">Turn off</button>` : ''}</div></div>`;
+      ${prob ? `<p class="msg err small">${esc(prob)}</p>` : ''}${extra}
+      <div class="bar">${buttons}</div></div>`;
   };
+  const has2 = !!(E && E.MUJINA_STRATUM2_URL), fb2 = fbOf('pool2');
+  const backup = `<div class="small" style="margin-top:8px"><b>Backup pool</b> ${has2 ? fbBadge(fb2) || badge('set up') : badge('none')}
+      <div class="muted" id="ln-pool2">${has2 ? esc(poolHost(E.MUJINA_STRATUM2_URL)) : 'Mined when the pool has no work.'}</div>
+      ${lp.pool2 ? `<p class="msg err small">${esc(lp.pool2)}</p>` : ''}
+      <div class="bar"><button class="btn sm" id="msPool2">${has2 ? 'Change backup' : 'Add a backup pool'}</button>${has2 ? '<button class="btn sm" id="msPool2Off">Remove backup</button>' : ''}</div></div>`;
   return `<div class="panel" id="msPanel"><div class="ph"><h3>Mining source</h3><span class="muted small">Changes apply at once: boards keep their work until the new source has some.</span></div>
-    <div class="grid g3">${card('pool', 'Pool', 'Stratum V1 or V2 pool')}${card('btc', 'Bitcoin', 'Your Bitcoin Core: IPC, RPC or both')}${card('bch', 'Bitcoin Cash', 'Your Bitcoin Cash Node, here or on another machine')}</div>
+    <div class="grid g3">${card('pool', 'Pool', 'Stratum V1 or V2 pool', E && E.MUJINA_STRATUM_URL ? backup : '')}${card('btc', 'Bitcoin', 'Your Bitcoin Core: IPC, RPC or both')}${card('bch', 'Bitcoin Cash', 'Your Bitcoin Cash Node, here or on another machine')}</div>
+    ${fallbackHtml(E)}
     <div id="msBoards"></div>
     <div id="msFinder" style="margin-top:14px"></div>
     <div id="msForm"></div>
+  </div>`;
+}
+
+// The fallback chain: the lanes in use, then what each falls back to.
+function fallbackHtml(E) {
+  const L = lanesOf(), chain = D.lanes?.fallback || [], on = D.lanes?.fallback_on !== false;
+  if (!L.length) return '';
+  const secs = +(E?.MUJINA_CHAIN_FAILOVER_SECS || 120);
+  const step = (name, b) => `<span class="chainstep">${esc(name)} ${b}</span>`;
+  const steps = L.map(l => step(laneWords(l), badge('in use', 'ok'))).concat(chain.map(f => step(laneWords(f.lane), fbBadge(f))));
+  return `<div class="panel inset" id="fbPanel" style="margin-top:14px"><div class="ph"><h3>Fallback</h3>
+      <label class="right small"><input type="checkbox" id="fbOn" ${on ? 'checked' : ''}> Fall back to what is set up but not in use</label></div>
+    <p class="small muted">When a lane in use has had no work for ${secs >= 60 ? num(secs / 60, secs % 60 ? 1 : 0) + ' min' : secs + ' s'}, its boards mine the next one that has work, in this order, and go back as soon as something higher has work again.${!on ? ' Off: only the backup pool and the other lanes in use are used.' : ''}</p>
+    <div class="chain">${steps.join('<span class="faint"> → </span>')}</div>
+    ${chain.length ? '' : '<p class="small faint">Nothing to fall back to yet: add a backup pool, or set up a node or a pool and keep it as a fallback (Turn off keeps its settings).</p>'}
   </div>`;
 }
 
@@ -1629,8 +1669,21 @@ function bindMiningSource(E) {
   for (const b of el.querySelectorAll('[data-setup]')) b.onclick = () => openSetup(b.dataset.setup, E);
   for (const b of el.querySelectorAll('[data-off]')) b.onclick = async () => {
     const lane = b.dataset.off;
-    if (!await confirmBox(`Turn off ${laneName(lane)}?`, `Its boards move to what still runs (or wait, if nothing does). Its settings are kept, to turn it back on later.`)) return;
+    if (!await confirmBox(`Turn off ${laneName(lane)}?`, `Its boards move to what is still in use (or wait, if nothing is). Its settings are kept: it stays a fallback for when everything in use has no work, and you can turn it back on later.`)) return;
     try { await api('POST', '/console/nodes/unlink', { lane }); renderSettings(true); } catch (e) { alert(e.message); }
+  };
+  for (const b of el.querySelectorAll('[data-use]')) b.onclick = async () => {
+    const lane = b.dataset.use;
+    if (!await confirmBox(`Mine to ${laneWords(lane)} now?`, `It becomes a lane in use: boards are shared over the lanes in use (Which board mines what sets each board).`)) return;
+    try { await api('POST', '/console/lanes/use', { lane }); renderSettings(true); } catch (e) { alert(e.message); }
+  };
+  if ($('msPool2')) $('msPool2').onclick = () => openPoolForm(E, 2);
+  if ($('msPool2Off')) $('msPool2Off').onclick = async () => {
+    if (!await confirmBox('Remove the backup pool?', 'Its settings are deleted. Boards on it go back to the pool, or to the next fallback.')) return;
+    try { await api('POST', '/console/pool/remove-backup', {}); renderSettings(true); } catch (e) { alert(e.message); }
+  };
+  if ($('fbOn')) $('fbOn').onchange = async e => {
+    try { await api('POST', '/console/fallback', { on: e.target.checked }); renderSettings(true); } catch (err) { alert(err.message); e.target.checked = !e.target.checked; }
   };
   runFinder(false);
   // First run: nothing set up yet, so lead with what was found.
@@ -1641,7 +1694,10 @@ function refreshMiningSource() {
   const L = lanesOf(), m = D.mujina || {};
   const set = (id, h) => { const e = $(id); if (e) e.innerHTML = h; };
   const p = m.pool;
-  set('ln-pool', L.includes('pool') && p ? `${p.connected ? '<span class="okc">connected</span>' : esc(p.status || '')} · <span class="mono">${esc(poolHost(p.url))}</span> · ${esc(p.protocol || '')}` : 'Stratum V1 or V2 pool');
+  const pline = q => `${q.refused ? '<span class="hot">refused</span>' : q.connected ? '<span class="okc">connected</span>' : esc(q.status || '')} · <span class="mono">${esc(poolHost(q.url))}</span> · ${esc(q.protocol || '')}`;
+  const p1 = p && p.slot === 1 ? p : null, p2 = p ? (p.slot === 2 ? p : p.backup) : null;
+  set('ln-pool', p1 ? pline(p1) + (p1.refused ? `<div class="hot">${esc(cap(p1.refused.meaning))} ${esc(p1.refused.fix)}</div>` : '') : 'Stratum V1 or V2 pool');
+  if (p2) set('ln-pool2', pline(p2) + (p2.refused ? `<div class="hot">${esc(cap(p2.refused.meaning))} ${esc(p2.refused.fix)}</div>` : ''));
   const n = m.node;
   set('ln-btc', L.includes('btc') && n ? `${n.connected ? '<span class="okc">connected</span>' : esc(n.status || 'connecting')} · ${esc((n.link || '').toUpperCase())}${n.link === 'both' ? ` (now ${esc((n.active_path || '').toUpperCase())}${n.failovers ? `, ${num(n.failovers)} switches` : ''})` : ''} · ${esc(short(n.payout_address))}` : 'Your Bitcoin Core: IPC, RPC or both');
   const c = m.bch;
@@ -1700,7 +1756,7 @@ async function runFinder(force) {
 }
 
 function openSetup(lane, E) {
-  if (lane === 'pool') return openPoolForm(E);
+  if (lane === 'pool') return openPoolForm(E, 1);
   const n = lane === 'btc' ? D.mujina?.node : D.mujina?.bch;
   openNodeForm({ lane, manual: true, link: n?.link || (lane === 'btc' ? 'rpc' : 'rpc'), address: n?.payout_address || '', rpc_url: (n?.rpc_url || '').replace(/^bch\+/, '') });
 }
@@ -1827,28 +1883,57 @@ async function runFix(fix, node) {
 }
 
 /* -- pool form -- */
-function openPoolForm(E) {
-  E = E || {}; LINKF = null; TESTR = null;
-  const um = /^(stratum2?)\+tcp:\/\/([^:/]+):(\d+)(?:\/(.+))?$/.exec(E.MUJINA_STRATUM_URL || '') || [];
-  POOLF = { proto: um[1] === 'stratum2' ? 'v2' : 'v1', host: um[2] || '', port: um[3] || '', key: um[4] || '', user: E.MUJINA_STRATUM_USER || '', password: E.MUJINA_STRATUM_PASS || 'x', coin: E.MUJINA_STRATUM_COIN || 'btc' };
-  const P = POOLF, st = D.mujina?.settings || {};
-  $('msForm').innerHTML = `<div class="panel inset" id="pf"><div class="ph"><h3>Pool</h3><button class="btn sm right" id="pfClose">Close</button></div>
+// A pool host is a name or an IP address: only digits is the port typed
+// into the wrong box (the server checks the same).
+function hostProblem(h) {
+  h = h.trim();
+  if (!h) return "Enter the pool's host name or IP address.";
+  if (/^\d+$/.test(h)) return "Enter the pool's host name or IP address here, not the port.";
+  if (/^[\d.]+$/.test(h)) {
+    const p = h.split('.');
+    return p.length === 4 && p.every(x => /^\d{1,3}$/.test(x) && +x <= 255) ? '' : 'Not a valid IP address: four numbers from 0 to 255, e.g. 192.0.2.10.';
+  }
+  if (h.includes(':')) return '';
+  const labels = h.replace(/\.$/, '').split('.');
+  if (h.length > 253 || !labels.every(l => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(l))) return 'Not a valid host name: letters, digits, - and dots, e.g. pool.example.com.';
+  if (/^\d+$/.test(labels[labels.length - 1])) return 'Not a valid IP address: four numbers from 0 to 255, e.g. 192.0.2.10.';
+  return '';
+}
+
+function openPoolForm(E, slot) {
+  E = E || {}; LINKF = null; TESTR = null; slot = slot === 2 ? 2 : 1;
+  const K = slot === 2 ? 'MUJINA_STRATUM2_' : 'MUJINA_STRATUM_';
+  const um = /^(stratum2?)\+tcp:\/\/([^:/]+):(\d+)(?:\/(.+))?$/.exec(E[K + 'URL'] || '') || [];
+  POOLF = { slot, proto: um[1] === 'stratum2' ? 'v2' : 'v1', host: um[2] || '', port: um[3] || '', key: um[4] || '', user: E[K + 'USER'] || (slot === 2 ? E.MUJINA_STRATUM_USER || '' : ''), password: E[K + 'PASS'] || 'x', coin: E[K + 'COIN'] || E.MUJINA_STRATUM_COIN || 'btc' };
+  const P = POOLF, st = D.mujina?.settings || {}, L = lanesOf();
+  // Pool 1 while mining to your nodes: mine to it, or keep it as their fallback.
+  const askUse = slot === 1 && !L.includes('pool') && L.some(l => l === 'btc' || l === 'bch');
+  let useNow = !askUse;
+  $('msForm').innerHTML = `<div class="panel inset" id="pf"><div class="ph"><h3>${slot === 2 ? 'Backup pool (pool 2)' : 'Pool'}</h3><button class="btn sm right" id="pfClose">Close</button></div>
+    ${slot === 2 ? '<p class="small muted">Mined when the pool has had no work for 2 minutes (it is down, or refuses Mujina), until the pool has work again. It may speak the other Stratum version than the pool.</p>' : ''}
+    ${askUse ? `<div class="field"><label>Use<small>You mine to your nodes now. Keep the pool as their fallback (mined only when every node has no work), or mine to it alongside them.</small></label><div class="seg" id="pfUse"><button data-v="fallback">Keep as a fallback</button><button data-v="now">Mine to it now</button></div></div>` : ''}
     <div class="field"><label>Protocol<small>Stratum V1: what most pools speak. Stratum V2: encrypted, and the pool proves who it is with its authority key</small></label><div class="seg" id="pfProto"><button data-v="v1">Stratum V1</button><button data-v="v2">Stratum V2</button></div></div>
-    <div class="field"><label>Pool host and port<small>e.g. public-pool.io 21496, solo.ckpool.org 3333</small></label><span><input type="text" id="pfHost" style="width:230px" value="${esc(P.host)}" placeholder="pool host"> : <input type="number" id="pfPort" style="width:90px" min="1" max="65535" value="${esc(P.port)}" placeholder="port"></span></div>
+    <div class="field"><label>Pool host and port<small>The host name (e.g. public-pool.io, solo.ckpool.org) or IP address (e.g. a pool on another machine of your network); the port in its own box</small></label><span><input type="text" id="pfHost" style="width:230px" value="${esc(P.host)}" placeholder="pool host or IP"> : <input type="number" id="pfPort" style="width:90px" min="1" max="65535" value="${esc(P.port)}" placeholder="port"></span><div class="msg err small" id="pfHostMsg"></div></div>
     <div class="field" id="pfKeyRow"><label>Authority key (V2)<small>The pool's authority public key (base58)</small></label><input type="text" id="pfKey" style="width:360px" value="${esc(P.key)}"></div>
     <div class="field"><label>User / payout address<small>Your pool account, or for solo pools your own address${st.name ? `; the miner name is appended: .${esc(st.name)}` : ''}</small></label><input type="text" id="pfUser" style="width:380px" spellcheck="false" value="${esc(P.user)}"></div>
     <div class="field"><label>Password<small>Most pools take x</small></label><input type="text" id="pfPass" style="width:140px" value="${esc(P.password)}"></div>
     <div class="field"><label>Coin<small>What the pool mines; for the dashboard</small></label><select id="pfCoin"><option value="btc">BTC</option><option value="bch" ${P.coin === 'bch' ? 'selected' : ''}>BCH</option></select></div>
-    <div class="bar"><button class="btn" id="pfTest">Test</button><button class="btn primary" id="pfSave">Save and mine to it</button><span class="msg" id="pfMsg"></span></div><div id="pfCheck"></div></div>`;
-  const sync = () => { segSet('pfProto', P.proto); $('pfKeyRow').classList.toggle('hidden', P.proto !== 'v2'); };
+    <div class="bar"><button class="btn" id="pfTest">Test</button><button class="btn primary" id="pfSave">${slot === 2 ? 'Save backup pool' : askUse ? 'Save' : 'Save and mine to it'}</button><span class="msg" id="pfMsg"></span></div><div id="pfCheck"></div></div>`;
+  const sync = () => { segSet('pfProto', P.proto); $('pfKeyRow').classList.toggle('hidden', P.proto !== 'v2'); if (askUse) segSet('pfUse', useNow ? 'now' : 'fallback'); };
   sync();
   $('pfProto').onclick = e => { if (e.target.dataset.v) { P.proto = e.target.dataset.v; sync(); } };
+  if (askUse) $('pfUse').onclick = e => { if (e.target.dataset.v) { useNow = e.target.dataset.v === 'now'; sync(); } };
   $('pfClose').onclick = () => { POOLF = null; $('msForm').innerHTML = ''; };
+  const hostOf = () => $('pfHost').value.trim().replace(/^stratum2?\+tcp:\/\//, '').replace(/:\d+$/, '');
+  $('pfHost').oninput = () => { $('pfHostMsg').textContent = hostProblem(hostOf()); };
   const req = () => {
-    const host = $('pfHost').value.trim().replace(/^stratum2?\+tcp:\/\//, ''), port = $('pfPort').value.trim();
-    return { url: P.proto === 'v2' ? `stratum2+tcp://${host}:${port}/${$('pfKey').value.trim()}` : `stratum+tcp://${host}:${port}`, user: $('pfUser').value.trim(), password: $('pfPass').value.trim(), coin: $('pfCoin').value };
+    const host = hostOf(), port = $('pfPort').value.trim();
+    return { slot, use_now: useNow, url: P.proto === 'v2' ? `stratum2+tcp://${host}:${port}/${$('pfKey').value.trim()}` : `stratum+tcp://${host}:${port}`, user: $('pfUser').value.trim(), password: $('pfPass').value.trim(), coin: $('pfCoin').value };
   };
   const test = async () => {
+    const bad = hostProblem(hostOf());
+    $('pfHostMsg').textContent = bad;
+    if (bad) { $('pfCheck').innerHTML = ''; return null; }
     $('pfCheck').innerHTML = '<p class="faint small">Testing…</p>';
     try { const t = await api('POST', '/console/pool/test', req()); $('pfCheck').innerHTML = checklistHtml(t); return t; } catch (e) { $('pfCheck').innerHTML = `<p class="msg err">${esc(e.message)}</p>`; return null; }
   };
@@ -1856,8 +1941,15 @@ function openPoolForm(E) {
   $('pfSave').onclick = async () => {
     const t = await test(); if (!t || !t.ok) { say('pfMsg', 'Fix the failing lines first.', 'err'); return; }
     const r = req();
-    if (!await confirmBox('Mine to this pool?', `${r.url} as ${r.user}.\nBoards on the pool lane keep their current work until the pool has sent some.`)) return;
-    try { await api('POST', '/console/pool/save', r); say('pfMsg', 'Saved: switching as soon as the pool has work.', 'good'); setTimeout(() => renderSettings(true), 1500); } catch (e) { say('pfMsg', e.message, 'err'); }
+    const what = slot === 2 ? `${r.url} as ${r.user}.\nIt is mined only while the pool has no work.`
+      : !useNow ? `${r.url} as ${r.user}.\nKept as the fallback for your nodes: mined only when every node has no work.`
+      : `${r.url} as ${r.user}.\nBoards on the pool lane keep their current work until the pool has sent some.`;
+    if (!await confirmBox(slot === 2 ? 'Save this backup pool?' : useNow ? 'Mine to this pool?' : 'Keep this pool as a fallback?', what)) return;
+    try {
+      await api('POST', '/console/pool/save', r);
+      say('pfMsg', slot === 2 ? 'Saved: it starts when the pool has had no work for a minute.' : useNow ? 'Saved: switching as soon as the pool has work.' : 'Saved as a fallback.', 'good');
+      setTimeout(() => renderSettings(true), 1500);
+    } catch (e) { say('pfMsg', e.message, 'err'); }
   };
 }
 
@@ -1904,7 +1996,7 @@ function nodeCard(kind) {
   const bs = (m.boards || []).filter(x => (x.chain || (L.length === 1 ? L[0] : '')) === kind);
   const ibd = !!b.initialblockdownload, linked = !!s && s.connected !== false;
   let st;
-  if (!on) st = badge('not set up');
+  if (!on) st = fbOf(kind) ? fbBadge(fbOf(kind)) : badge('not set up');
   else if (!up) st = badge(n?.starting ? 'node starting' : 'node not answering', 'bad');
   else if (ibd) st = badge(`syncing ${((b.verificationprogress || 0) * 100).toFixed(1)}%`, 'warn');
   else if (!linked) st = badge('Mujina not linked', 'bad');

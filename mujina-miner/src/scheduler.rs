@@ -180,6 +180,44 @@ pub struct RoutingConfig {
     /// Lane for boards no rule names (`MUJINA_DEFAULT_LANE`), when that
     /// lane runs; otherwise they are balanced.
     pub default_lane: Option<String>,
+    /// Fallback lanes, best first: sources that only take boards whose own
+    /// lane (and every other lane in use) has had no work for
+    /// `failover_after`. Set by the mining-source manager. The backup pool
+    /// ([`BACKUP_POOL`]) is always one, and comes first for pool boards.
+    pub fallback: Vec<String>,
+}
+
+/// Lane label of the backup pool (pool 2).
+pub const BACKUP_POOL: &str = "pool2";
+
+/// What one running source is doing, published every route tick for the
+/// mining-source manager (it starts and stops the fallback lanes) and the
+/// web page.
+#[derive(Debug, Clone, Default, serde::Serialize, utoipa::ToSchema)]
+pub struct SourceUse {
+    /// Lane label ("pool", "pool2", "btc", "bch").
+    pub lane: String,
+    pub name: String,
+    /// Has work now.
+    pub up: bool,
+    /// Seconds without work (since it started, or since its work stopped).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub down_secs: Option<u64>,
+    /// Boards mining it now.
+    pub boards: usize,
+    /// Boards that belong to it (their own lane), wherever they mine now.
+    pub own_boards: usize,
+    /// A replacement still waiting for its first job.
+    pub pending: bool,
+    /// Only takes boards whose own lane has no work.
+    pub fallback: bool,
+}
+
+static USAGE: std::sync::Mutex<Vec<SourceUse>> = std::sync::Mutex::new(Vec::new());
+
+/// The sources as of the last route tick.
+pub fn usage() -> Vec<SourceUse> {
+    USAGE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Lanes a board can be put on.
@@ -191,6 +229,7 @@ impl Default for RoutingConfig {
             rules: Vec::new(),
             failover_after: Some(DEFAULT_FAILOVER_AFTER),
             default_lane: None,
+            fallback: Vec::new(),
         }
     }
 }
@@ -238,6 +277,7 @@ impl RoutingConfig {
             rules,
             failover_after,
             default_lane,
+            fallback: Vec::new(),
         })
     }
 
@@ -380,6 +420,12 @@ struct Scheduler {
 
     /// How threads are split across sources.
     routing: RoutingConfig,
+
+    /// Since when boards (threads with an expected hashrate) have been
+    /// here. A source's time without work counts only from then: pools
+    /// connect only once there is hashrate to declare, so at startup every
+    /// source is "down" until the boards come up, and that is no outage.
+    boards_since: Option<Instant>,
 }
 
 impl Scheduler {
@@ -393,7 +439,24 @@ impl Scheduler {
             startup_gate: StartupGate::new(),
             paused: false,
             routing,
+            boards_since: None,
         }
+    }
+
+    /// Keep [`Self::boards_since`] up to date.
+    fn note_boards(&mut self, now: Instant) {
+        if self.eligible_thread_ids().next().is_some() {
+            self.boards_since.get_or_insert(now);
+        } else {
+            self.boards_since = None;
+        }
+    }
+
+    /// How long a source has been without work while boards were here.
+    fn down_for(&self, id: SourceId, now: Instant) -> Option<Duration> {
+        let since = self.sources.get(id)?.down_since?;
+        let from = self.boards_since.map_or(now, |b| b.max(since));
+        Some(now.saturating_duration_since(from))
     }
 
     /// More than one source: threads are routed (see [`RoutingConfig`]).
@@ -412,6 +475,17 @@ impl Scheduler {
         self.sources.get(id).is_some_and(|s| s.last_job.is_some())
     }
 
+    /// A lane that only takes boards when theirs has no work.
+    fn is_fallback_lane(&self, lane: Option<&str>) -> bool {
+        lane.is_some_and(|l| l == BACKUP_POOL || self.routing.fallback.iter().any(|f| f == l))
+    }
+
+    fn is_fallback(&self, id: SourceId) -> bool {
+        self.sources
+            .get(id)
+            .is_some_and(|s| self.is_fallback_lane(s.chain.as_deref()))
+    }
+
     /// Sources boards may be routed to (not a replacement still waiting
     /// for its first job).
     fn routable(&self) -> impl Iterator<Item = SourceId> + '_ {
@@ -419,6 +493,48 @@ impl Scheduler {
             .iter()
             .filter(|(_, s)| !s.pending)
             .map(|(id, _)| id)
+    }
+
+    /// Sources a board can belong to: routable, and not a fallback.
+    fn primaries(&self) -> impl Iterator<Item = SourceId> + '_ {
+        self.routable().filter(|id| !self.is_fallback(*id))
+    }
+
+    /// Where a board whose own source `preferred` has no work goes, best
+    /// first: the backup pool (for pool boards), the other lanes in use,
+    /// then the fallback lanes in their order.
+    fn fallback_order(&self, thread_id: ThreadId, preferred: SourceId) -> Vec<SourceId> {
+        let mut order = Vec::new();
+        let own = self.sources.get(preferred).and_then(|s| s.chain.clone());
+        if own.as_deref() == Some("pool")
+            && let Some(b) = self.lane_source(BACKUP_POOL)
+        {
+            order.push(b);
+        }
+        let mut others: Vec<SourceId> = self.primaries().filter(|id| *id != preferred).collect();
+        others.sort_by_key(|sid| {
+            self.threads
+                .iter()
+                .filter(|(tid, t)| *tid != thread_id && t.assigned == Some(*sid))
+                .count()
+        });
+        order.extend(others);
+        for lane in &self.routing.fallback {
+            if let Some(id) = self.lane_source(lane)
+                && !order.contains(&id)
+                && id != preferred
+            {
+                order.push(id);
+            }
+            // The backup pool follows the pool when the pool is a fallback.
+            if lane == "pool"
+                && let Some(b) = self.lane_source(BACKUP_POOL)
+                && !order.contains(&b)
+            {
+                order.push(b);
+            }
+        }
+        order
     }
 
     /// The source a thread is mining now: its route, or (before routing
@@ -442,6 +558,11 @@ impl Scheduler {
             .map(|(id, _)| id)
     }
 
+    /// A lane's source, when boards can belong to it (not a fallback).
+    fn primary_lane_source(&self, lane: &str) -> Option<SourceId> {
+        self.lane_source(lane).filter(|id| !self.is_fallback(*id))
+    }
+
     /// The source a thread should belong to: a matching rule, else the one
     /// it already has, else the source with the fewest threads.
     fn preferred_source(&self, thread_id: ThreadId) -> Option<SourceId> {
@@ -449,14 +570,14 @@ impl Scheduler {
         let name = entry.thread.name().to_ascii_lowercase();
         for (pattern, chain) in &self.routing.rules {
             if name.contains(pattern.as_str())
-                && let Some(id) = self.lane_source(chain)
+                && let Some(id) = self.primary_lane_source(chain)
             {
                 return Some(id);
             }
         }
         if let Some(p) = entry
             .preferred
-            .filter(|p| self.sources.get(*p).is_some_and(|s| !s.pending))
+            .filter(|p| self.sources.get(*p).is_some_and(|s| !s.pending) && !self.is_fallback(*p))
         {
             return Some(p);
         }
@@ -464,13 +585,13 @@ impl Scheduler {
             .routing
             .default_lane
             .as_deref()
-            .and_then(|l| self.lane_source(l))
+            .and_then(|l| self.primary_lane_source(l))
         {
             return Some(id);
         }
         // Balance: fewest threads already preferring it; ties go to the
         // earliest-registered source (the primary).
-        self.routable().min_by_key(|sid| {
+        self.primaries().min_by_key(|sid| {
             self.threads
                 .iter()
                 .filter(|(tid, t)| *tid != thread_id && t.preferred == Some(*sid))
@@ -486,44 +607,79 @@ impl Scheduler {
         // Never move a board off work onto a source that has none: a board
         // routed somewhere new (a lane switch, a new pool) keeps mining what
         // it has until the new source sends its first job.
-        if let Some(current) = self.current_source(thread_id)
-            && current != preferred
-            && self.source_is_up(current)
-            && self.sources.get(current).is_some_and(|s| !s.pending)
-        {
-            return current;
-        }
-        let Some(after) = self.routing.failover_after else {
-            return preferred;
-        };
+        let current = self.current_source(thread_id).filter(|c| {
+            *c != preferred
+                && self.source_is_up(*c)
+                && self.sources.get(*c).is_some_and(|s| !s.pending)
+        });
         let down_long_enough = self
-            .sources
-            .get(preferred)
-            .and_then(|s| s.down_since)
-            .is_some_and(|t| now.duration_since(t) >= after);
+            .routing
+            .failover_after
+            .is_some_and(|after| self.down_for(preferred, now).is_some_and(|d| d >= after));
         if !down_long_enough {
-            return preferred;
+            return current.unwrap_or(preferred);
         }
-        // Lend the thread to the up source with the fewest threads.
-        self.routable()
-            .filter(|sid| *sid != preferred && self.source_is_up(*sid))
-            .min_by_key(|sid| {
-                self.threads
-                    .iter()
-                    .filter(|(tid, t)| *tid != thread_id && t.assigned == Some(*sid))
-                    .count()
-            })
+        // Lend the thread to the best source that has work: the backup
+        // pool, another lane in use (fewest threads), then the fallback
+        // lanes. Re-checked every tick, so a board moves back up the chain
+        // as soon as something better has work again.
+        self.fallback_order(thread_id, preferred)
+            .into_iter()
+            .find(|sid| self.source_is_up(*sid))
+            .or(current)
             .unwrap_or(preferred)
+    }
+
+    /// Publish what each source is doing (see [`usage`]).
+    fn publish_usage(&mut self) {
+        let now = Instant::now();
+        self.note_boards(now);
+        let multi = self.multi_source();
+        let eligible = self.eligible_thread_ids().count();
+        let list: Vec<SourceUse> = self
+            .sources
+            .iter()
+            .map(|(id, s)| SourceUse {
+                lane: s.chain.clone().unwrap_or_default(),
+                name: s.name.clone(),
+                up: s.last_job.is_some(),
+                down_secs: self.down_for(id, now).map(|d| d.as_secs()),
+                boards: if multi {
+                    self.threads
+                        .values()
+                        .filter(|t| t.assigned == Some(id))
+                        .count()
+                } else if s.last_job.is_some() {
+                    eligible
+                } else {
+                    0
+                },
+                own_boards: if multi {
+                    self.threads
+                        .values()
+                        .filter(|t| t.preferred == Some(id))
+                        .count()
+                } else {
+                    eligible
+                },
+                pending: s.pending,
+                fallback: self.is_fallback(id),
+            })
+            .collect();
+        let in_use = |lane: &str| list.iter().any(|u| u.lane == lane && u.boards > 0);
+        crate::job_source::pool_stats::set_in_use(in_use("pool"), in_use(BACKUP_POOL));
+        *USAGE.lock().unwrap_or_else(|e| e.into_inner()) = list;
     }
 
     /// Re-evaluate every thread's preferred and assigned source and move
     /// the ones that changed. Sources that gained or lost threads re-issue
     /// their current job so the extranonce space is re-split.
     async fn reroute(&mut self, share_channels: &mut ShareStream) {
+        let now = Instant::now();
+        self.note_boards(now);
         if !self.multi_source() {
             return;
         }
-        let now = Instant::now();
         let mut changes = Vec::new();
         let mut allocation_changed = false;
         let ids: Vec<ThreadId> = self.eligible_thread_ids().collect();
@@ -588,6 +744,8 @@ impl Scheduler {
         if allocation_changed && !self.startup_gate.is_holding() {
             self.broadcast_hashrate_change().await;
         }
+        // The page and the fallback supervisor see the move at once.
+        self.publish_usage();
     }
 
     /// Aggregate measured hashrate from per-thread estimators.
@@ -632,9 +790,24 @@ impl Scheduler {
                 None => self.expected_hashrate(),
             };
         }
-        // One source boards can be routed to (plus replacements): it gets
-        // every board.
-        if self.routable().count() <= 1 {
+        // A fallback is sized for the boards lent to it, or for every board
+        // while it waits (a pool connects only once it has hashrate).
+        if self.is_fallback(source_id) {
+            let lent: HashRate = self
+                .threads
+                .values()
+                .filter(|t| t.assigned == Some(source_id))
+                .filter_map(|t| t.expected)
+                .sum();
+            return if lent.is_zero() {
+                self.expected_hashrate()
+            } else {
+                lent
+            };
+        }
+        // One source boards belong to (plus replacements and fallbacks): it
+        // gets every board.
+        if self.primaries().count() <= 1 {
             return self.expected_hashrate();
         }
         // A thread counts for its own source even while lent to another, so
@@ -1619,8 +1792,11 @@ impl Scheduler {
                 }
 
                 // Failover / fail-back timing
-                _ = route_interval.tick(), if self.multi_source() => {
-                    self.reroute(&mut share_channels).await;
+                _ = route_interval.tick() => {
+                    if self.multi_source() {
+                        self.reroute(&mut share_channels).await;
+                    }
+                    self.publish_usage();
                 }
 
                 // Share channels (from tasks)
@@ -2245,6 +2421,7 @@ mod routing_tests {
                 .collect(),
             failover_after: Some(DEFAULT_FAILOVER_AFTER),
             default_lane: None,
+            fallback: Vec::new(),
         }
     }
 
@@ -2434,6 +2611,148 @@ mod routing_tests {
         assert_eq!(last(&got_b).as_deref(), Some("bch-2"));
         assert_eq!(h.s.eligible_thread_ids_for(btc), vec![a]);
         assert!(!all(&got_a).contains(&"bch-2".to_string()));
+    }
+
+    #[tokio::test]
+    async fn pool_boards_walk_the_fallback_chain_and_come_back_up_it() {
+        // Mining to a pool, with a backup pool and Bitcoin Core then
+        // Bitcoin Cash Node as fallbacks.
+        let mut cfg = rules_instant_failover(&[]);
+        cfg.fallback = vec!["btc".into(), "bch".into()];
+        let mut h = Harness::new(cfg);
+        let pool = h.source("pool").await;
+        let (a, got_a) = h.board("NerdQX-aaaa").await;
+        let (b, _) = h.board("NerdQX-bbbb").await;
+        h.job(pool, "pool-1").await;
+        let pool2 = h.source(BACKUP_POOL).await;
+        let btc = h.source("btc").await;
+        let bch = h.source("bch").await;
+        h.job(btc, "btc-1").await;
+        h.job(bch, "bch-1").await;
+        h.s.reroute(&mut h.shares).await;
+        // With work everywhere, every board mines the pool: fallbacks are
+        // never a board's own lane.
+        assert_eq!(
+            (h.chain_of(a), h.chain_of(b)),
+            ("pool".into(), "pool".into())
+        );
+
+        // The pool goes quiet, the backup pool has nothing yet: the nodes,
+        // Bitcoin Core first.
+        h.s.handle_clear_jobs(pool, &mut h.shares);
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!((h.chain_of(a), h.chain_of(b)), ("btc".into(), "btc".into()));
+        assert_eq!(last(&got_a).as_deref(), Some("btc-1"));
+
+        // The backup pool connects: it comes before the nodes.
+        h.job(pool2, "pool2-1").await;
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(
+            (h.chain_of(a), h.chain_of(b)),
+            ("pool2".into(), "pool2".into())
+        );
+
+        // Bitcoin Core and the backup pool go too: Bitcoin Cash Node.
+        h.s.handle_clear_jobs(pool2, &mut h.shares);
+        h.s.handle_clear_jobs(btc, &mut h.shares);
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(h.chain_of(a), "bch");
+
+        // Pool 1 is back: straight home, past everything else.
+        h.job(pool, "pool-2").await;
+        assert_eq!(
+            (h.chain_of(a), h.chain_of(b)),
+            ("pool".into(), "pool".into())
+        );
+        assert_eq!(last(&got_a).as_deref(), Some("pool-2"));
+        // A waiting fallback is sized for every board, so a pool would
+        // connect with a real hashrate.
+        assert!(!h.s.allocated_hashrate(pool2).is_zero());
+    }
+
+    #[tokio::test]
+    async fn node_boards_fall_back_to_the_other_node_then_the_pools() {
+        let mut cfg = rules_instant_failover(&[("aaaa", "btc"), ("bbbb", "bch")]);
+        cfg.fallback = vec!["pool".into()];
+        let mut h = Harness::new(cfg);
+        let btc = h.source("btc").await;
+        let bch = h.source("bch").await;
+        let (a, _) = h.board("NerdQX-aaaa").await;
+        let (b, _) = h.board("NerdQX-bbbb").await;
+        h.job(btc, "btc-1").await;
+        h.job(bch, "bch-1").await;
+        let pool = h.source("pool").await;
+        let pool2 = h.source(BACKUP_POOL).await;
+        h.job(pool, "pool-1").await;
+        h.job(pool2, "pool2-1").await;
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!((h.chain_of(a), h.chain_of(b)), ("btc".into(), "bch".into()));
+
+        // Bitcoin Core down: the other node, not the pool.
+        h.s.handle_clear_jobs(btc, &mut h.shares);
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(h.chain_of(a), "bch");
+
+        // Both nodes down: the pool, then the backup pool.
+        h.s.handle_clear_jobs(bch, &mut h.shares);
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(
+            (h.chain_of(a), h.chain_of(b)),
+            ("pool".into(), "pool".into())
+        );
+        h.s.handle_clear_jobs(pool, &mut h.shares);
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(h.chain_of(a), "pool2");
+
+        // Each node takes its own boards back as soon as it has work.
+        h.job(bch, "bch-2").await;
+        assert_eq!(h.chain_of(b), "bch");
+        assert_eq!(h.chain_of(a), "bch");
+        h.job(btc, "btc-2").await;
+        assert_eq!((h.chain_of(a), h.chain_of(b)), ("btc".into(), "bch".into()));
+    }
+
+    #[test]
+    fn time_without_work_counts_only_while_boards_are_here() {
+        let mut s = Scheduler::with_routing(RoutingConfig::default());
+        let (_etx, erx) = mpsc::channel::<SourceEvent>(1);
+        let (ctx, _crx) = mpsc::channel(1);
+        drop(erx);
+        let long_ago = Instant::now() - Duration::from_secs(600);
+        let id = s.sources.insert(SourceEntry {
+            name: "pool".into(),
+            url: None,
+            command_tx: ctx,
+            last_job: None,
+            difficulty_alarm: DebouncedAlarm::new(HIGH_DIFFICULTY_DEBOUNCE),
+            chain: Some("pool".into()),
+            down_since: Some(long_ago),
+            stop: None,
+            pending: false,
+        });
+        let now = Instant::now();
+        // No boards yet: no outage, however long the source has waited.
+        assert_eq!(s.down_for(id, now), Some(Duration::ZERO));
+        // Boards came 30 s ago: 30 s.
+        s.boards_since = Some(now - Duration::from_secs(30));
+        assert_eq!(s.down_for(id, now).unwrap().as_secs(), 30);
+        // A source that lost its work after the boards came: since then.
+        s.sources[id].down_since = Some(now - Duration::from_secs(5));
+        assert_eq!(s.down_for(id, now).unwrap().as_secs(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_rule_naming_a_fallback_lane_does_not_make_it_a_boards_lane() {
+        let mut cfg = rules_instant_failover(&[("aaaa", "btc")]);
+        cfg.fallback = vec!["btc".into()];
+        let mut h = Harness::new(cfg);
+        let pool = h.source("pool").await;
+        let btc = h.source("btc").await;
+        let (a, _) = h.board("NerdQX-aaaa").await;
+        h.job(pool, "pool-1").await;
+        h.job(btc, "btc-1").await;
+        h.s.reroute(&mut h.shares).await;
+        assert_eq!(h.chain_of(a), "pool");
     }
 
     #[tokio::test]

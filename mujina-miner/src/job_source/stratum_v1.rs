@@ -15,7 +15,8 @@ use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::stratum_v1::{
-    ClientCommand, ClientEvent, Connector, JobNotification, PoolConfig, StratumV1Client,
+    ClientCommand, ClientEvent, Connector, JobNotification, PoolConfig, StratumError,
+    StratumV1Client,
 };
 use crate::tracing::prelude::*;
 use crate::types::{Difficulty, HashRate, ShareRate};
@@ -127,9 +128,13 @@ impl ExponentialBackoff {
 enum ConnectOutcome {
     /// Graceful shutdown requested.
     Shutdown,
-    /// Connection lost; retry after backoff.
-    Disconnected,
-    /// Unrecoverable error (e.g. auth failure); stop retrying.
+    /// Connection lost (and why); retry after backoff.
+    Disconnected(String),
+    /// The pool refused the user and password (its message). Tried again
+    /// after the refusal delay: a fallback mines meanwhile, and Mujina comes
+    /// back when the pool takes it.
+    Refused(String),
+    /// Unrecoverable error (an unusable URL); stop retrying.
     Fatal(anyhow::Error),
 }
 
@@ -168,6 +173,9 @@ pub struct StratumV1Source {
 
     /// Factory for creating transport connections.
     connector: Box<dyn Connector>,
+
+    /// The pool record this source keeps (pool 1 or the backup pool).
+    stats: super::pool_stats::Pool,
 }
 
 /// Protocol state after successful subscription.
@@ -206,7 +214,14 @@ impl StratumV1Source {
             last_suggested_difficulty: None,
             cooldown_until: None,
             connector,
+            stats: Default::default(),
         }
+    }
+
+    /// Keep this source's record as `pool` (pool 1 or the backup pool).
+    pub fn with_stats(mut self, pool: super::pool_stats::Pool) -> Self {
+        self.stats = pool;
+        self
     }
 
     /// Human-readable name derived from pool URL (e.g., "solo.ckpool.org:3333").
@@ -273,7 +288,7 @@ impl StratumV1Source {
                     debug!("Pool doesn't support version rolling");
                 }
 
-                super::pool_stats::version_mask(authorized_mask);
+                self.stats.version_mask(authorized_mask);
                 // Store the mask (or lack thereof)
                 if let Some(state) = &mut self.state {
                     state.version_mask = authorized_mask;
@@ -299,7 +314,7 @@ impl StratumV1Source {
                     "Subscribed."
                 );
 
-                super::pool_stats::subscribed(&extranonce1, extranonce2_size);
+                self.stats.subscribed(&extranonce1, extranonce2_size);
                 // Update or create protocol state
                 // Preserve version_mask if already set by VersionRollingConfigured
                 if let Some(state) = &mut self.state {
@@ -319,7 +334,7 @@ impl StratumV1Source {
                 debug!(job_id = %job.job_id, clean_jobs = job.clean_jobs, "Received job from pool");
 
                 let clean_jobs = job.clean_jobs;
-                super::pool_stats::job(super::pool_stats::JobDetail {
+                self.stats.job(super::pool_stats::JobDetail {
                     job_id: job.job_id.clone(),
                     clean: clean_jobs,
                     prev_hash: Some(job.prev_hash.to_string()),
@@ -343,7 +358,7 @@ impl StratumV1Source {
             ClientEvent::DifficultyChanged(diff) => {
                 let difficulty = Difficulty::from_f64(diff);
                 info!(difficulty = %difficulty, "Pool difficulty set");
-                super::pool_stats::difficulty(diff);
+                self.stats.difficulty(diff);
                 if let Some(state) = &mut self.state {
                     state.share_difficulty = Some(difficulty);
                 }
@@ -351,7 +366,7 @@ impl StratumV1Source {
 
             ClientEvent::VersionMaskSet(mask) => {
                 info!(mask = format!("{:#010x}", mask), "Version mask set");
-                super::pool_stats::version_mask(Some(mask));
+                self.stats.version_mask(Some(mask));
                 if let Some(state) = &mut self.state {
                     state.version_mask = Some(mask);
                 }
@@ -359,7 +374,7 @@ impl StratumV1Source {
 
             ClientEvent::ShareAccepted { job_id, nonce } => {
                 self.first_share_logged = true;
-                super::pool_stats::accepted(1, Some((&job_id, nonce)));
+                self.stats.accepted(1, Some((&job_id, nonce)));
                 info!(
                     pool = %self.config.url,
                     nonce = format!("{:#010x}", nonce),
@@ -369,7 +384,8 @@ impl StratumV1Source {
             }
 
             ClientEvent::ShareRejected { job_id, reason } => {
-                super::pool_stats::rejected(&reason.to_string(), Some(&job_id), None);
+                self.stats
+                    .rejected(&reason.to_string(), Some(&job_id), None);
                 warn!(
                     pool = %self.config.url,
                     job_id = %job_id,
@@ -523,7 +539,8 @@ impl StratumV1Source {
     /// exponential backoff when the connection drops.
     pub async fn run(mut self) -> Result<()> {
         info!(pool = %self.config.url, "Waiting for hash threads before connecting");
-        super::pool_stats::init("Stratum V1", &self.config.url, &self.config.username);
+        self.stats
+            .init("Stratum V1", &self.config.url, &self.config.username);
 
         // Phase 1: wait until hash threads are available before connecting.
         // Drain commands; only UpdateHashRate matters here.
@@ -557,18 +574,36 @@ impl StratumV1Source {
             self.first_share_logged = false;
 
             info!(pool = %self.config.url, "Connecting to pool");
-            super::pool_stats::set_status("connecting");
+            self.stats.set_status("connecting");
 
             let connected_at = Instant::now();
             match self.connect_and_run().await {
                 ConnectOutcome::Shutdown => return Ok(()),
                 ConnectOutcome::Fatal(e) => {
                     error!(error = %e, "Fatal pool error, not reconnecting");
-                    super::pool_stats::disconnected(&format!("fatal, not reconnecting: {e}"));
+                    self.stats
+                        .disconnected(&format!("fatal, not reconnecting: {e}"));
                     return Err(e);
                 }
-                ConnectOutcome::Disconnected => {
-                    super::pool_stats::disconnected("connection lost");
+                ConnectOutcome::Refused(message) => {
+                    let retry = super::stratum_v2::REFUSED_RETRY;
+                    self.stats.refused(&message, retry);
+                    let (meaning, fix) = super::pool_stats::explain_refusal(
+                        "Stratum V1",
+                        &message,
+                        &self.config.url,
+                    );
+                    error!(pool = %self.config.url, "Pool refused Mujina: {meaning} {fix} Trying again in 5 min.");
+                    if let Err(e) = self.event_tx.send(SourceEvent::ClearJobs).await {
+                        warn!(error = %e, "Failed to send ClearJobs");
+                    }
+                    backoff.reset();
+                    if self.backoff_wait(retry).await {
+                        return Ok(());
+                    }
+                }
+                ConnectOutcome::Disconnected(why) => {
+                    self.stats.disconnected(&why);
                     // Invalidate stale work from the dead connection.
                     if let Err(e) = self.event_tx.send(SourceEvent::ClearJobs).await {
                         warn!(error = %e, "Failed to send ClearJobs");
@@ -610,7 +645,8 @@ impl StratumV1Source {
             client_command_rx,
             self.shutdown.clone(),
             initial_difficulty,
-        );
+        )
+        .with_stats(self.stats);
 
         let transport = tokio::select! {
             result = self.connector.connect() => {
@@ -621,7 +657,7 @@ impl StratumV1Source {
                             return ConnectOutcome::Fatal(e.into());
                         }
                         warn!(error = %e, "Failed to connect");
-                        return ConnectOutcome::Disconnected;
+                        return ConnectOutcome::Disconnected(super::pool_stats::why_connect_failed(&e.to_string()));
                     }
                 }
             }
@@ -631,7 +667,7 @@ impl StratumV1Source {
         };
 
         let client_handle = tokio::spawn(async move { client.run_with_transport(transport).await });
-        super::pool_stats::connected();
+        self.stats.connected();
 
         // Main event loop
 
@@ -668,7 +704,7 @@ impl StratumV1Source {
                                 "Submitting share"
                             );
 
-                            super::pool_stats::submitted(&share.job_id, share.nonce);
+                            self.stats.submitted(&share.job_id, share.nonce);
                             match self.share_to_submit_params(share) {
                                 Ok(submit_params) => {
                                     if let Err(e) = client_command_tx.send(
@@ -718,18 +754,21 @@ impl StratumV1Source {
         // Client task exited -- determine outcome from its return value.
         match client_handle.await {
             Ok(Ok(())) => ConnectOutcome::Shutdown,
+            Ok(Err(StratumError::AuthorizationFailed(message))) => ConnectOutcome::Refused(message),
             Ok(Err(e)) => {
                 if e.is_fatal() {
                     ConnectOutcome::Fatal(e.into())
                 } else {
                     warn!(error = %e, "Disconnected from pool");
-                    ConnectOutcome::Disconnected
+                    ConnectOutcome::Disconnected(super::pool_stats::why_connect_failed(
+                        &e.to_string(),
+                    ))
                 }
             }
             Err(join_err) if join_err.is_cancelled() => {
                 // The source killed the client; so it was an
                 // intentional disconnect, not a crash.
-                ConnectOutcome::Disconnected
+                ConnectOutcome::Disconnected("connection lost".into())
             }
             Err(join_err) => {
                 ConnectOutcome::Fatal(anyhow::anyhow!("Client task panicked: {}", join_err))
@@ -809,7 +848,6 @@ mod tests {
             username: "testworker".to_string(),
             password: "x".to_string(),
             user_agent: "test".to_string(),
-            ..Default::default()
         };
 
         let mut source = StratumV1Source::new(
@@ -1641,7 +1679,6 @@ mod tests {
             username: "testworker".to_string(),
             password: "x".to_string(),
             user_agent: "test".to_string(),
-            ..Default::default()
         };
 
         let source = StratumV1Source::new(
@@ -1870,8 +1907,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn fatal_error_stops_retrying() {
-        let (source, _event_rx, command_tx, mock_tx, _shutdown) = source_with_mock_transports();
+    async fn a_refused_login_is_tried_again_after_five_minutes() {
+        let (source, _event_rx, command_tx, mock_tx, shutdown) = source_with_mock_transports();
 
         let (transport, mut handle) = MockTransport::pair();
         mock_tx.send(transport).await.unwrap();
@@ -1889,15 +1926,23 @@ mod tests {
 
         // mining.authorize -- reject
         let msg = handle.recv().await;
+        let refused_at = Instant::now();
         handle.send(JsonRpcMessage::Response {
             id: msg.id().unwrap(),
             result: Some(json!(false)),
             error: None,
         });
 
-        // Source should return Err (fatal, no reconnect).
-        let result = source_handle.await.unwrap();
-        assert!(result.is_err(), "expected fatal error, got Ok");
+        // Not given up: a new connection, five minutes later (a fallback
+        // mines meanwhile, and Mujina comes back once the pool takes it).
+        let (transport2, mut handle2) = MockTransport::pair();
+        mock_tx.send(transport2).await.unwrap();
+        let _ = handle2.recv().await;
+        assert!(refused_at.elapsed() >= crate::job_source::stratum_v2::REFUSED_RETRY);
+        assert!(!source_handle.is_finished());
+
+        shutdown.cancel();
+        source_handle.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]

@@ -5,6 +5,48 @@ What Mujina-Custom adds to and changes from
 split from upstream at `f7c45b4` (2026-10-27); later upstream fixes are
 taken as listed in [docs/upstream.md](docs/upstream.md).
 
+## Backup pool, fallback chain and clearer pool errors
+
+- **Backup pool (pool 2)**: its own host, port, Stratum V1 or V2,
+  authority key, user, password and coin (Settings → Mining source → Pool →
+  Add a backup pool; `MUJINA_STRATUM2_*`). Each pool keeps its own record
+  on the Pool page and in `GET /api/v0/pool` (`backup`).
+- **Fallback chain.** A board whose lane has had no work for
+  `MUJINA_CHAIN_FAILOVER_SECS` mines, in order: the backup pool (for pool
+  boards), another lane in use, then the lanes set up but not in use (your
+  nodes when mining to a pool, the node for the pool's coin first; the pool
+  then the backup pool when mining to your nodes). Boards move back up the
+  chain as soon as something higher has work. The backup pool and the
+  unused lanes are started only when needed (halfway through the failover
+  time of the step before) and stopped 5 minutes after. A V1↔V2 change of
+  pool needs no restart. `MUJINA_FALLBACK=off` leaves out the unused
+  lanes. Shown on the Fallback panel in Settings, on the dashboard and the
+  Pool page while boards are on a fallback, in `mujinactl check`, and in the
+  new `GET /api/v0/lanes`.
+- **Time without work counts only while boards are present**, so startup
+  (pools wait for the boards' hashrate before they connect) is never taken
+  for an outage.
+- **Turn off keeps a lane as a fallback**; **Mine to it now** puts it back
+  in use. Setting up a pool while mining to your nodes asks whether to keep
+  it as their fallback or to mine to it now.
+- **A pool that refuses Mujina says why, and is tried again.** A Stratum V2
+  refusal (`unsupported-protocol` on a job-declaration port,
+  `unknown-user`, ...) or a refused V1 login used to stop that pool for
+  good with a bare error code. Now the Pool page, the Settings card and
+  `mujinactl check` show what the pool answered, what it means and what to
+  do (e.g. which port), and the pool is tried again every 5 minutes while
+  the fallback mines. A pool that can't be reached says why (the name
+  doesn't resolve, nothing on the port, no answer, no V2 handshake).
+- **Pool host check.** A host that is only a number (the port typed into
+  the host box) or a malformed IP address is refused, on the form and when
+  the settings are read. Host names and IPv4/IPv6 addresses, such as a
+  pool on another machine of your network, are accepted.
+- **node.sock carries only mining**: documented that every call Mujina-
+  Custom makes to Core outside mining is RPC over HTTP; `bitcoin-cli` 31+
+  defaults to the IPC socket, so `-noipcconnect` is recommended for your
+  own scripts.
+- Fixes for Rust 1.97's clippy (no change in behaviour).
+
 ## Standalone release
 
 The fork was first built and run on one mining machine. This release makes

@@ -96,6 +96,9 @@ pub fn router(console: Arc<Console>) -> Router {
         .route("/console/nodes/describe", post(nodes_describe))
         .route("/console/nodes/link", post(nodes_link))
         .route("/console/nodes/unlink", post(nodes_unlink))
+        .route("/console/lanes/use", post(lanes_use))
+        .route("/console/pool/remove-backup", post(pool_remove_backup))
+        .route("/console/fallback", post(fallback_save))
         .route("/console/nodes/fix/plan", post(fix_plan))
         .route("/console/nodes/fix/apply", post(fix_apply))
         .route("/console/nodes/fix/job/{id}", get(fix_job))
@@ -214,6 +217,70 @@ async fn nodes_link(State(c): S, Json(r): Json<super::link::NodeRequest>) -> Res
 #[derive(Deserialize)]
 struct LaneReq {
     lane: String,
+}
+
+/// Mine to a lane that is set up but only kept as a fallback.
+async fn lanes_use(State(c): S, Json(r): Json<LaneReq>) -> Response {
+    if !matches!(r.lane.as_str(), "pool" | "btc" | "bch") {
+        return fail(StatusCode::BAD_REQUEST, "lane must be pool, btc or bch");
+    }
+    let mut lanes = super::link::lanes_now();
+    if !lanes.contains(&r.lane) {
+        lanes.push(r.lane.clone());
+    }
+    let mut m = BTreeMap::new();
+    m.insert("MUJINA_LANES".to_string(), lanes.join(","));
+    if let Err(e) = c.env.write_link(&m) {
+        return fail(StatusCode::BAD_REQUEST, e);
+    }
+    info!(lane = %r.lane, "web UI: lane in use again");
+    match crate::sources::reload().await {
+        Ok(applied) => ok(json!({"applied": applied})),
+        Err(e) => fail(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+/// Forget the backup pool.
+async fn pool_remove_backup(State(c): S) -> Response {
+    let m: BTreeMap<String, String> = [
+        "MUJINA_STRATUM2_URL",
+        "MUJINA_STRATUM2_USER",
+        "MUJINA_STRATUM2_PASS",
+        "MUJINA_STRATUM2_COIN",
+    ]
+    .iter()
+    .map(|k| (k.to_string(), String::new()))
+    .collect();
+    if let Err(e) = c.env.write_link(&m) {
+        return fail(StatusCode::BAD_REQUEST, e);
+    }
+    info!("web UI: backup pool removed");
+    match crate::sources::reload().await {
+        Ok(applied) => ok(json!({"applied": applied})),
+        Err(e) => fail(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct FallbackReq {
+    on: bool,
+}
+
+/// Falling back to the lanes set up but not in use, on or off.
+async fn fallback_save(State(c): S, Json(r): Json<FallbackReq>) -> Response {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "MUJINA_FALLBACK".to_string(),
+        if r.on { "" } else { "off" }.to_string(),
+    );
+    if let Err(e) = c.env.write_link(&m) {
+        return fail(StatusCode::BAD_REQUEST, e);
+    }
+    info!(on = r.on, "web UI: fallback to the lanes not in use");
+    match crate::sources::reload().await {
+        Ok(applied) => ok(json!({"applied": applied})),
+        Err(e) => fail(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
 }
 
 async fn nodes_unlink(State(c): S, Json(r): Json<LaneReq>) -> Response {
@@ -349,15 +416,21 @@ async fn pool_save(State(c): S, Json(r): Json<super::link::PoolRequest>) -> Resp
         )
             .into_response();
     }
+    let backup = r.slot == 2;
+    let pre = if backup {
+        "MUJINA_STRATUM2"
+    } else {
+        "MUJINA_STRATUM"
+    };
     let mut lanes = super::link::lanes_now();
-    if !lanes.iter().any(|l| l == "pool") {
+    if !backup && r.use_now && !lanes.iter().any(|l| l == "pool") {
         lanes.push("pool".into());
     }
     let mut m = BTreeMap::new();
-    m.insert("MUJINA_STRATUM_URL".to_string(), r.url.trim().to_string());
-    m.insert("MUJINA_STRATUM_USER".to_string(), r.user.trim().to_string());
+    m.insert(format!("{pre}_URL"), r.url.trim().to_string());
+    m.insert(format!("{pre}_USER"), r.user.trim().to_string());
     m.insert(
-        "MUJINA_STRATUM_PASS".to_string(),
+        format!("{pre}_PASS"),
         if r.password.trim().is_empty() {
             "x".into()
         } else {
@@ -365,18 +438,27 @@ async fn pool_save(State(c): S, Json(r): Json<super::link::PoolRequest>) -> Resp
         },
     );
     m.insert(
-        "MUJINA_STRATUM_COIN".to_string(),
+        format!("{pre}_COIN"),
         if r.coin == "bch" {
             "bch".into()
         } else {
             "btc".into()
         },
     );
-    m.insert("MUJINA_LANES".to_string(), lanes.join(","));
+    // Pool 1 kept as a fallback: the lanes in use are written out, so the
+    // pool is not taken for one of them.
+    m.insert(
+        "MUJINA_LANES".to_string(),
+        if lanes.is_empty() {
+            "none".into()
+        } else {
+            lanes.join(",")
+        },
+    );
     if let Err(e) = c.env.write_link(&m) {
         return fail(StatusCode::BAD_REQUEST, e);
     }
-    info!(url = %r.url, "web UI: pool saved");
+    info!(url = %r.url, slot = if backup { 2 } else { 1 }, use_now = r.use_now, "web UI: pool saved");
     match crate::sources::reload().await {
         Ok(applied) => ok(json!({"test": report, "applied": applied})),
         Err(e) => fail(

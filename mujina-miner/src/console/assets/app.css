@@ -396,3 +396,6 @@ pre.diff .del { color: var(--ember, #ff5a2a); }
 .checklist { table-layout: fixed; }
 .checklist td { overflow-wrap: anywhere; word-break: break-word; }
 .checklist td:first-child { width: 26px; }
+/* Settings → Mining source: the fallback chain */
+.chain { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; }
+.chainstep { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border: 1px solid var(--edge2); border-radius: var(--radius); }

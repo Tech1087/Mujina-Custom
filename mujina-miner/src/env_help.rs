@@ -105,7 +105,7 @@ const GROUPS: &[EnvGroup] = &[
             },
             EnvVar {
                 name: "MUJINA_CHAIN_FAILOVER_SECS",
-                summary: "A board whose lane has had no work this long mines another lane until it is back; 0 = never.",
+                summary: "A board whose lane has had no work this long mines the next source in the fallback chain (backup pool, another lane in use, then the lanes not in use) until its lane has work again; 0 = never.",
                 default: Some("120"),
                 example: None,
             },
@@ -131,6 +131,36 @@ const GROUPS: &[EnvGroup] = &[
                 name: "MUJINA_STRATUM_COIN",
                 summary: "What the pool mines (btc or bch), for the dashboard.",
                 default: Some("btc"),
+                example: None,
+            },
+            EnvVar {
+                name: "MUJINA_STRATUM2_URL",
+                summary: "The backup pool (pool 2), mined while the pool has no work: Stratum V1 or V2, like MUJINA_STRATUM_URL. Started only when needed.",
+                default: None,
+                example: Some("stratum+tcp://backup.example.com:3333"),
+            },
+            EnvVar {
+                name: "MUJINA_STRATUM2_USER",
+                summary: "The backup pool's user or payout address.",
+                default: None,
+                example: None,
+            },
+            EnvVar {
+                name: "MUJINA_STRATUM2_PASS",
+                summary: "The backup pool's password.",
+                default: Some("x"),
+                example: None,
+            },
+            EnvVar {
+                name: "MUJINA_STRATUM2_COIN",
+                summary: "What the backup pool mines (btc or bch).",
+                default: Some("the pool's coin"),
+                example: None,
+            },
+            EnvVar {
+                name: "MUJINA_FALLBACK",
+                summary: "off: never mine to lanes that are set up but not in use (your nodes when mining to a pool, the pools when mining to your nodes). The backup pool is used either way.",
+                default: Some("on"),
                 example: None,
             },
             EnvVar {

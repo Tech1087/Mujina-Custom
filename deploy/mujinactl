@@ -857,13 +857,22 @@ cmd_check() {
   if [[ -L $OPT/current ]]; then ok "release $(cat "$VERSION_FILE" 2>/dev/null || echo '?')"; else f "not installed in $OPT" "sudo deploy/install.sh (from a clone)"; return 1; fi
   if systemctl is-active --quiet mujina; then ok "mujina.service running"; else f "mujina.service is $(systemctl is-active mujina || true)" "sudo systemctl start mujina; journalctl -u mujina -n 50"; fi
   systemctl is-active --quiet mujina-watchdog.timer && ok "watchdog timer on" || f "mujina-watchdog.timer off" "sudo systemctl enable --now mujina-watchdog.timer"
-  local miner=""
+  local miner="" lanes="" pool=""
   miner=$(curl -fsS --max-time 5 "$(api_url)/miner" 2>/dev/null || true)
+  lanes=$(curl -fsS --max-time 5 "$(api_url)/lanes" 2>/dev/null || true)
+  pool=$(curl -fsS --max-time 5 "$(api_url)/pool" 2>/dev/null || true)
   if [[ -n "$miner" ]]; then
     ok "API answers at $(api_url)"
-    python3 -I - "$miner" <<'PY' || fails=$((fails + 1))
+    python3 -I - "$miner" "${lanes:-null}" "${pool:-null}" <<'PY' || fails=$((fails + 1))
 import json, sys
 m = json.loads(sys.argv[1])
+def obj(text):
+    try:
+        v = json.loads(text)
+    except ValueError:
+        return {}
+    return v if isinstance(v, dict) else {}
+lanes, pool = obj(sys.argv[2]), obj(sys.argv[3])
 G, Y, R, N = "\033[32m", "\033[33m", "\033[31m", "\033[0m"
 import os
 if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
@@ -885,6 +894,23 @@ for s in srcs:
     state = "has work" if s.get("has_work") else "no work yet"
     mark = f"{G}✔{N}" if s.get("has_work") else f"{Y}!{N}"
     print(f"  {mark} {lane}: {s.get('name')} — {state}{' (replacing the old one)' if s.get('pending') else ''}")
+# A pool that turned Mujina away says why, and what to do.
+for p in [pool, pool.get("backup") or {}]:
+    r = p.get("refused")
+    if r:
+        which = "backup pool" if p.get("slot") == 2 else "pool"
+        print(f"  {R}✘{N} the {which} refused Mujina ({r.get('code')}): {r.get('meaning')}")
+        print(f"    fix: {r.get('fix')} (web page → Settings → Mining source); Mujina tries again every 5 minutes")
+        bad += 1
+names = {"pool": "pool", "pool2": "backup pool", "btc": "Bitcoin Core", "bch": "Bitcoin Cash Node"}
+chain = lanes.get("fallback") or []
+if chain:
+    steps = ", then ".join(f"{names.get(f['lane'], f['lane'])} ({f['state']})" for f in chain)
+    print(f"  {G}✔{N} fallback: {steps}")
+elif lanes.get("running"):
+    print(f"  {Y}!{N} no fallback: nothing else is set up (a backup pool, or a node or pool kept as a fallback)")
+if lanes.get("fallback_note"):
+    print(f"  {Y}!{N} on fallback: {lanes['fallback_note']}")
 sys.exit(1 if bad else 0)
 PY
   else

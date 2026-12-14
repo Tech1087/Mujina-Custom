@@ -165,10 +165,29 @@ board, and it takes effect without a restart. A board keeps its current
 work until the new source has sent some, so it never sits idle on a source
 that has nothing to give.
 
-**Failover.** If a lane has no work for 2 minutes (node down, pool
-unreachable), its boards are lent to another lane that does, and come back
-when their own lane has work again. Set the time with
-`MUJINA_CHAIN_FAILOVER_SECS` (0 = never).
+**Fallback chain.** A board never sits idle while something set up has
+work. When its lane has had no work for 2 minutes (pool down or refusing
+Mujina, node down), it mines the next step that has work, and moves back
+up as soon as something higher does:
+
+- **Mining to a pool**: pool 1 → **backup pool** (pool 2) → your nodes.
+- **Mining to your nodes**: the other node → pool 1 → pool 2.
+
+Pool 2 has its own host, port, V1/V2, key, user and password, and
+switching between V1 and V2 needs no restart. The backup pool and the
+lanes you don't use run only while they are needed. A pool or node you
+**Turn off** keeps its settings and stays in the chain as a fallback;
+`MUJINA_FALLBACK=off` leaves those out. The dashboard, the Pool page and
+`mujinactl check` say when boards are on a fallback, and why. Set the time
+with `MUJINA_CHAIN_FAILOVER_SECS` (0 = never).
+
+**A pool that refuses Mujina says why.** If a pool turns Mujina away (wrong
+user or password, or a Stratum V2 port that doesn't take miners, such as a
+job declaration port), the Pool page and `mujinactl check` show what the
+pool answered, what it means and which port or setting to use. Mujina
+tries it again every 5 minutes and mines the fallback meanwhile. The pool
+form refuses a host that is only a number (the port in the wrong box); an
+IP address, such as a pool on another machine of your network, is fine.
 
 **Bitcoin Core: IPC, RPC or both.**
 
@@ -569,9 +588,12 @@ it.
   retries, watchdog.
 - Solo mining to your own Bitcoin Core (IPC, RPC or both) and Bitcoin Cash
   Node, with payout checks and block backups.
+- A backup pool and a fallback chain: pool 1 → pool 2 → your nodes, or
+  your nodes → the pools, back up the chain as soon as something higher
+  has work.
 - Stratum V2 pools.
 - Lanes: pool, BTC and BCH at once, per-board choice, live switching,
-  failover.
+  fallback.
 - The web page, with the node finder, test checklist and confirmed fixes.
 - Login, HTTPS, CSRF protection, API tokens, LAN-only access.
 - Flashing boards from the browser.

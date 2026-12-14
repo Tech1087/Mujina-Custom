@@ -102,6 +102,46 @@ pub const EDITABLE: &[Spec] = &[
         only_with: None,
         default: "btc",
     },
+    // The backup pool (pool 2), set in Settings -> Mining source.
+    Spec {
+        key: "MUJINA_STRATUM2_URL",
+        kind: Kind::Text {
+            pattern: r"^$|^stratum2?\+tcp://[A-Za-z0-9.\-]+:[0-9]{1,5}(/[1-9A-HJ-NP-Za-km-z]+)?$",
+            hint: "backup pool: stratum+tcp://host:port or stratum2+tcp://host:port/authority_key; empty = none",
+        },
+        only_with: None,
+        default: "",
+    },
+    Spec {
+        key: "MUJINA_STRATUM2_USER",
+        kind: Kind::Text {
+            pattern: r#"^[^\s"'#\\]{0,200}$"#,
+            hint: "the backup pool's user or payout address; no spaces",
+        },
+        only_with: None,
+        default: "",
+    },
+    Spec {
+        key: "MUJINA_STRATUM2_PASS",
+        kind: Kind::Text {
+            pattern: r#"^[^\s"'#\\]{0,200}$"#,
+            hint: "no spaces or quotes (most pools take x)",
+        },
+        only_with: None,
+        default: "x",
+    },
+    Spec {
+        key: "MUJINA_STRATUM2_COIN",
+        kind: Kind::Choice(&["", "btc", "bch"]),
+        only_with: None,
+        default: "",
+    },
+    Spec {
+        key: "MUJINA_FALLBACK",
+        kind: Kind::Choice(&["", "on", "off"]),
+        only_with: None,
+        default: "on",
+    },
     Spec {
         key: "MUJINA_TUNER_MODE",
         kind: Kind::Choice(&["", "hashrate", "efficiency", "off"]),
@@ -437,6 +477,11 @@ pub const LINK_KEYS: &[&str] = &[
     "MUJINA_STRATUM_USER",
     "MUJINA_STRATUM_PASS",
     "MUJINA_STRATUM_COIN",
+    "MUJINA_STRATUM2_URL",
+    "MUJINA_STRATUM2_USER",
+    "MUJINA_STRATUM2_PASS",
+    "MUJINA_STRATUM2_COIN",
+    "MUJINA_FALLBACK",
     "MUJINA_BTC_LINK",
     "MUJINA_BTC_IPC_SOCKET",
     "MUJINA_BTC_RPC_URL",

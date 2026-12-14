@@ -60,10 +60,8 @@ impl Sv2PoolUrl {
         let (host, port) = authority
             .rsplit_once(':')
             .ok_or("SV2 pool URL needs a port, e.g. stratum2+tcp://host:43333/<key>")?;
+        crate::config::check_pool_host(host)?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
-        if host.is_empty() {
-            return Err("pool URL has no host");
-        }
         let port = port
             .parse::<u16>()
             .map_err(|_| "pool URL port must be a number from 0 to 65535")?;
@@ -172,6 +170,14 @@ mod tests {
                 "stratum2+tcp://pool.example:99999/{SRI_EXAMPLE_KEY}"
             ))
             .is_err()
+        );
+        // The port typed into the host field.
+        assert_eq!(
+            Sv2PoolUrl::parse(&format!("stratum2+tcp://3336:3336/{SRI_EXAMPLE_KEY}")),
+            Err("enter the pool's host name or IP address, not the port")
+        );
+        assert!(
+            Sv2PoolUrl::parse(&format!("stratum2+tcp://192.0.2.18:3336/{SRI_EXAMPLE_KEY}")).is_ok()
         );
     }
 
