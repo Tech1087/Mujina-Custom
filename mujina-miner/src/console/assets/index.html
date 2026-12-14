@@ -71,7 +71,7 @@
     <div class="dlg-body">
       <fieldset id="fsTuner">
         <legend>NerdQX tuner</legend>
-        <p class="note">The NerdQX firmware's tuner, run by Mujina: one change at a time (the base clock, the core voltage, or one chip's trim), then 60 s to settle and 120 s to measure each chip's valid and hardware-error counters. A weak chip is trimmed down instead of raising the shared rail for all four. Saved per board.</p>
+        <p class="note">Finds the fastest (or most efficient) point each chip holds: one change at a time (the base clock, the core voltage, or one chip's trim), then 60 s to settle and 120 s to measure each chip's valid and hardware-error counters. A weak chip is trimmed down instead of raising the shared rail for all four. Saved per board.</p>
         <div class="field"><label for="tOn">Tuner on<small>Off: the board runs the manual point below</small></label><input type="checkbox" id="tOn"></div>
         <div class="field"><label>Mode<small id="tModeHelp"></small></label><div class="seg" id="tMode"><button type="button" data-v="hashrate">Max hashrate</button><button type="button" data-v="efficiency">Efficiency</button></div></div>
         <div class="field"><label>Base clock range<small id="tFreqLim"></small></label><div class="range2"><input type="number" id="tFmin" step="1"><span>–</span><input type="number" id="tFmax" step="1"><span>MHz</span></div></div>

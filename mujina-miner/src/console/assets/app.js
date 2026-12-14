@@ -53,7 +53,7 @@ function pct(p, d = 2) {
   if (!nz(p)) return '—';
   p *= 100;
   if (p === 0) return '0%';
-  if (p < 0.0001) return p.toExponential(1) + '%';
+  if (p < 0.0001 || p >= 1e6) return p.toExponential(1) + '%';
   return (p < 1 ? p.toPrecision(2) : p.toFixed(d)) + '%';
 }
 const sats = s => nz(s) ? (s / 1e8).toFixed(s >= 1e8 ? 3 : 8).replace(/0+$/, '').replace(/\.$/, '') : '—';
@@ -1720,10 +1720,12 @@ function boardLanesHtml() {
 
 /* -- finder -- */
 async function runFinder(force) {
-  const el = $('msFinder'); if (!el) return;
+  let el = $('msFinder'); if (!el) return;
   if (!SCAN || force) {
     el.innerHTML = '<p class="faint small">Looking for nodes on this machine…</p>';
     try { SCAN = await api('GET', '/console/nodes/scan'); } catch (e) { SCAN = { nodes: [], error: e.message }; }
+    // The page may have been redrawn (or left) while the scan ran.
+    el = $('msFinder'); if (!el) return;
   }
   const nodes = (SCAN.nodes || []).filter(n => n.type !== 'unknown' || n.running || n.conf_found);
   let h = `<div class="ph"><h3>Nodes on this machine</h3><span class="muted small">running nodes, their systemd units and the usual data folders</span><button class="btn sm right" id="fdAgain">Look again</button><button class="btn sm" id="fdManual">Enter one by hand</button></div>`;
@@ -1742,8 +1744,8 @@ async function runFinder(force) {
       <td>${n.linked ? badge('linked as ' + laneName(n.linked), 'ok') : `<button class="btn sm primary" data-mine="${esc(n.id)}" data-lane="${lane}">Mine to it?</button>`}</td></tr>`;
   }).join('')}</table></div>`;
   el.innerHTML = h;
-  $('fdAgain').onclick = () => runFinder(true);
-  $('fdManual').onclick = () => openNodeForm({ lane: 'btc', manual: true });
+  el.querySelector('#fdAgain').onclick = () => runFinder(true);
+  el.querySelector('#fdManual').onclick = () => openNodeForm({ lane: 'btc', manual: true });
   for (const b of el.querySelectorAll('[data-mine]')) b.onclick = () => {
     const n = (SCAN.nodes || []).find(x => x.id === b.dataset.mine); if (!n) return;
     openNodeForm({
