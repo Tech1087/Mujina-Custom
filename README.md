@@ -16,6 +16,7 @@ nodes clear of bad peers.
 **Contents**
 
 - [At a glance](#at-a-glance)
+- [Screenshots](#screenshots)
 - [Supported hardware](#supported-hardware)
 - [Requirements](#requirements)
 - [Install](#install)
@@ -54,6 +55,41 @@ nodes clear of bad peers.
 | **Security** | admin password for every change, HTTPS, LAN-only, API tokens |
 | **Nodes** | optional **peer-guard** bans spy nodes, crawlers and other chains' nodes |
 | **System** | Ubuntu 24.04; Mujina runs as its own user and changes no system tuning |
+
+## Screenshots
+
+From a test setup: two simulated boards (one NerdQX, one NerdQAxe++), Bitcoin
+Core and Bitcoin Cash Node on regtest, and two local test pools. Every
+address is a published test vector. On regtest nearly every share is a
+block, hence the block counts and 100% odds.
+
+**Dashboard**: hashrate against what the boards should do, efficiency,
+power, the hottest chip, each chain, the share path and every board.
+
+![Dashboard](docs/images/dashboard.png)
+
+**A board**: its figures, the NerdQX tuner at work (what holds it back, its
+recent decisions), each chip, and the history charts.
+
+![A board on the Boards page](docs/images/board.png)
+
+**Tuner & settings**: the tuner, fans, version rolling and the manual
+point, per board.
+
+<p align="center"><img src="docs/images/tuner.png" alt="Tuner and board settings" width="520"></p>
+
+**Settings → Mining source**: the lanes, the backup pool and the fallback
+chain, here with pool 1 down and its boards on pool 2.
+
+![Mining source and fallback](docs/images/mining-source.png)
+
+**Pool page** on the backup pool, with the fallback note on top.
+
+![Pool page](docs/images/pool.png)
+
+**Bitcoin page**: your node, and what Mujina is mining on it.
+
+![Bitcoin page](docs/images/bitcoin.png)
 
 ## Supported hardware
 
